@@ -7,7 +7,8 @@ Commands:
   mail  - run ON the mail server: local listener, hostname vs PTR,
           outbound SMTP connectivity, DNSBL/RKN, domain DNS checks
 
-Run `python netcheck.py <command> -h` for options.
+Run without arguments for interactive mode (menu + prompts).
+Output language: --ru / --en (default: system locale).
 
 All IPs/domains in the examples and docstrings are fictional documentation
 values (203.0.113.0/24, 198.51.100.0/24, example.com); pass your own targets.
@@ -16,8 +17,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ctypes
 import ipaddress
 import json
+import os
 import re
 import socket
 import ssl
@@ -29,8 +32,11 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 UA = f"netcheck/{VERSION}"
+
+DEFAULT_DKIM_SELECTOR = "mail"
+DEFAULT_PORTS = "25,80,443"
 
 DOH_ENDPOINTS = ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query")
 CHEBUR_URL = "https://cheburcheck.ru/api/v1/check"
@@ -83,7 +89,278 @@ OUTBOUND_TARGETS = (
 
 _IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
 _RANGE_RE = re.compile(r"^(\d{1,3}\.\d{1,3}\.\d{1,3}\.)(\d{1,3})-(\d{1,3})$")
+_DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)+[A-Za-z]{2,63}$")
 _HTTP_RE = re.compile(rb"HTTP/\d(?:\.\d)?\s+(\d{3})")
+
+# --------------------------------------------------------------------------- i18n
+
+_LANG = "en"
+
+STRINGS: dict[str, dict[str, str]] = {
+    "ru": {
+        "app_desc": (
+            "Проверка IP-адресов, диапазонов и почтового сервера "
+            "(только стандартная библиотека Python)"
+        ),
+        "app_epilog": (
+            "Без аргументов запускается интерактивный режим (меню и подсказки).\n"
+            "Язык вывода: --ru / --en (по умолчанию — по локали системы)."
+        ),
+        "cmd_scan_help": "проверить IP, диапазон или подсеть с этой машины",
+        "cmd_mail_help": "запускать на почтовом сервере: порт 25, PTR/hostname, исходящий SMTP, DNS",
+        "arg_targets": "IP, диапазон a.b.c.d-e, CIDR (не больше /22) или список через запятую",
+        "arg_ports": "какие TCP-порты проверять (по умолчанию: 25,80,443)",
+        "arg_no_ports": "не проверять порты",
+        "arg_no_dnsbl": "не проверять DNSBL",
+        "arg_no_rkn": "не проверять реестр РКН (cheburcheck.ru)",
+        "arg_no_geo": "не запрашивать GEO/ASN (ipinfo.io)",
+        "arg_domain": "дополнительно проверить MX/SPF/DMARC/DKIM/PTR для домена",
+        "arg_dkim_selector": "селектор DKIM (по умолчанию: mail)",
+        "arg_timeout_scan": "таймаут сети, сек (по умолчанию: 3)",
+        "arg_timeout_mail": "таймаут сети, сек (по умолчанию: 5)",
+        "arg_workers": "число параллельных проверок для диапазона (по умолчанию: 32)",
+        "arg_ip": "публичный IP сервера (по умолчанию определяется автоматически)",
+        "arg_no_outbound": "не проверять исходящий SMTP",
+        "arg_ru": "вывод на русском (--ru)",
+        "arg_en": "вывод на английском (--en)",
+        "err_invalid_ip": "некорректный IPv4-адрес: {value}",
+        "err_invalid_subnet": "некорректная подсеть: {value}",
+        "err_subnet_too_large": "слишком большая подсеть (максимум /22): {value}",
+        "err_invalid_range": "некорректный диапазон: {value}",
+        "err_invalid_port": "некорректный порт: {value}",
+        "err_no_targets": "не указано ни одного адреса",
+        "err_workers": "ошибка: --workers должно быть >= 1",
+        "err_ip_unknown": "ошибка: не удалось определить публичный IP, укажи --ip <IP>",
+        "err_prefix": "Ошибка: ",
+        "hdr_ip": "IP",
+        "hdr_ptr": "PTR",
+        "hdr_dnsbl": "DNSBL",
+        "hdr_rkn": "РКН",
+        "hdr_geo": "GEO",
+        "hdr_ports": "ПОРТЫ",
+        "dnsbl_clean": "чисто",
+        "dnsbl_listed": "ЕСТЬ: {zones}",
+        "dnsbl_uce3": "UCE-L3 (листинг всей ASN, обычно игнорируется)",
+        "dnsbl_spamhaus_refused": "spamhaus: запрос отклонён (неопределённо)",
+        "rkn_clean": "чисто",
+        "rkn_blocked": "БЛОК",
+        "rkn_unknown": "?",
+        "notes_header": "Примечания:",
+        "note_dnsbl_listed": "{ip}: в DNSBL: {zones}",
+        "note_uce3": "UCE3 = UCEPROTECT Level 3: листинг всей ASN хостера, почтовики обычно игнорируют",
+        "note_spamhaus": (
+            "Запрос к Spamhaus отклонён (резолвер не допущен) — это не листинг, а неопределённость"
+        ),
+        "domain_header": "== Проверка домена: {domain} (селектор DKIM: {selector}) ==",
+        "mx_none": "MX: НЕТ/ОШИБКА{err}",
+        "no_a_record": "НЕТ A-ЗАПИСИ",
+        "no_a": "нет A",
+        "missing": "ОТСУТСТВУЕТ",
+        "spf_include": "  явный ip4:{ip} в SPF: {yesno}",
+        "yes": "ДА",
+        "no": "НЕТ",
+        "dkim_present": "DKIM {name}: есть: {shown}",
+        "dkim_missing": "DKIM {name}: ОТСУТСТВУЕТ",
+        "ptr_matches": "PTR {ip} -> {ptr} (совпадает с MX-хостом {host}: {yesno})",
+        "ptr_none_mx": "PTR {ip} -> нет (MX-хост {host})",
+        "mail_header": "== Проверка почтового сервера: {ip} ==",
+        "lbl_ptr": "PTR (rDNS)     : {value}",
+        "ptr_none": "нет",
+        "ptr_fwd_yes": "спереди резолвится в IP: да",
+        "ptr_fwd_mismatch": "спереди НЕ совпадает: {addrs}",
+        "lbl_host": "Имя хоста      : {host} | совпадает с PTR: {yesno}",
+        "lbl_rkn": "Реестр РКН     : {value}",
+        "lbl_dnsbl": "DNSBL          : {value}",
+        "rkn_blocked_subnets": "ЗАБЛОКИРОВАН (подсети: {subnets})",
+        "rkn_error": "? ({err})",
+        "skipped": "пропущено",
+        "lbl_inbound": "Вход :25       : {value}",
+        "inbound_listening": "СЛУШАЕТ локально - {banner}",
+        "inbound_not_listening": "НЕ слушает локально ({state})",
+        "no_banner": "(нет баннера)",
+        "lbl_outbound": "Исходящий SMTP :",
+        "st_ok": "OK",
+        "st_open": "открыт",
+        "st_open_no_banner": "открыт (нет баннера)",
+        "st_ok_tcp": "OK (tcp)",
+        "st_timeout": "таймаут",
+        "st_refused": "отказ",
+        "st_error": "ошибка",
+        "menu_title": "netcheck — интерактивный режим",
+        "menu_header": "Что проверяем?",
+        "menu_scan": "Проверить IP / диапазон / подсеть",
+        "menu_mail": "Проверить почтовый сервер (запускать на сервере)",
+        "menu_domain": "Проверить DNS домена (MX, SPF, DMARC, DKIM, PTR)",
+        "menu_lang_switch": "Switch language (English)",
+        "menu_exit": "Выход",
+        "prompt_choice": "Выбор: ",
+        "prompt_invalid": "Нет такого пункта, попробуй ещё раз.",
+        "prompt_targets": (
+            "IP, диапазон или подсеть (например, 000.000.000.000 или 000.000.000.0/24), Enter — назад: "
+        ),
+        "prompt_domain": "Домен для MX/SPF/DMARC/DKIM (Enter — пропустить): ",
+        "prompt_domain_req": "Домен (например, example.com): ",
+        "prompt_ports": "Порты через запятую (Enter — 25,80,443): ",
+        "prompt_ip": "IP сервера (Enter — определить автоматически): ",
+        "prompt_selector": "Селектор DKIM (Enter — mail): ",
+        "prompt_domain_invalid": "Домен выглядит некорректно (нужно что-то вроде example.com).",
+    },
+    "en": {
+        "app_desc": "IP/subnet and mail-server diagnostics (Python stdlib only)",
+        "app_epilog": (
+            "Run without arguments for interactive mode (menu + prompts).\n"
+            "Output language: --ru / --en (default: system locale)."
+        ),
+        "cmd_scan_help": "check IP(s), range or CIDR from this machine",
+        "cmd_mail_help": "run ON the mail server: port 25 listener, PTR/hostname, outbound SMTP, DNS",
+        "arg_targets": "IP, range a.b.c.d-e, CIDR (max /22) or comma-separated list",
+        "arg_ports": "TCP ports to probe (default: 25,80,443)",
+        "arg_no_ports": "skip TCP probing",
+        "arg_no_dnsbl": "skip DNSBL checks",
+        "arg_no_rkn": "skip RKN registry check (cheburcheck.ru)",
+        "arg_no_geo": "skip ipinfo.io geo/ASN lookup",
+        "arg_domain": "also check MX/SPF/DMARC/DKIM/PTR for this domain",
+        "arg_dkim_selector": "DKIM selector (default: mail)",
+        "arg_timeout_scan": "network timeout, seconds (default: 3)",
+        "arg_timeout_mail": "network timeout, seconds (default: 5)",
+        "arg_workers": "parallel workers for a range (default: 32)",
+        "arg_ip": "server public IP (default: auto-detect)",
+        "arg_no_outbound": "skip outbound SMTP tests",
+        "arg_ru": "Russian output (--ru)",
+        "arg_en": "English output (--en)",
+        "err_invalid_ip": "invalid IPv4 address: {value}",
+        "err_invalid_subnet": "invalid subnet: {value}",
+        "err_subnet_too_large": "subnet too large (max /22): {value}",
+        "err_invalid_range": "invalid range: {value}",
+        "err_invalid_port": "invalid port: {value}",
+        "err_no_targets": "no targets",
+        "err_workers": "error: --workers must be >= 1",
+        "err_ip_unknown": "error: could not determine public IP, pass --ip <IP>",
+        "err_prefix": "Error: ",
+        "hdr_ip": "IP",
+        "hdr_ptr": "PTR",
+        "hdr_dnsbl": "DNSBL",
+        "hdr_rkn": "RKN",
+        "hdr_geo": "GEO",
+        "hdr_ports": "PORTS",
+        "dnsbl_clean": "clean",
+        "dnsbl_listed": "LISTED: {zones}",
+        "dnsbl_uce3": "UCE-L3 (whole-ASN, usually ignored)",
+        "dnsbl_spamhaus_refused": "spamhaus: query refused (inconclusive)",
+        "rkn_clean": "clean",
+        "rkn_blocked": "BLOCKED",
+        "rkn_unknown": "?",
+        "notes_header": "Notes:",
+        "note_dnsbl_listed": "{ip}: DNSBL listed in {zones}",
+        "note_uce3": (
+            "UCE3 = UCEPROTECT Level 3: lists the whole hosting ASN, "
+            "normally ignored by mail servers"
+        ),
+        "note_spamhaus": (
+            "Spamhaus DNSBL query was refused (resolver not allowed) - "
+            "inconclusive, not a listing"
+        ),
+        "domain_header": "== Domain check: {domain} (DKIM selector: {selector}) ==",
+        "mx_none": "MX: NONE/ERROR{err}",
+        "no_a_record": "NO A RECORD",
+        "no_a": "no A",
+        "missing": "MISSING",
+        "spf_include": "  explicit ip4:{ip} in SPF: {yesno}",
+        "yes": "YES",
+        "no": "NO",
+        "dkim_present": "DKIM {name}: present: {shown}",
+        "dkim_missing": "DKIM {name}: MISSING",
+        "ptr_matches": "PTR {ip} -> {ptr} (matches MX host {host}: {yesno})",
+        "ptr_none_mx": "PTR {ip} -> none (MX host {host})",
+        "mail_header": "== Mail server check: {ip} ==",
+        "lbl_ptr": "PTR (rDNS)     : {value}",
+        "ptr_none": "none",
+        "ptr_fwd_yes": "forward resolves to IP: yes",
+        "ptr_fwd_mismatch": "forward MISMATCH: {addrs}",
+        "lbl_host": "Local hostname : {host} | matches PTR: {yesno}",
+        "lbl_rkn": "RKN registry   : {value}",
+        "lbl_dnsbl": "DNSBL          : {value}",
+        "rkn_blocked_subnets": "BLOCKED (subnets: {subnets})",
+        "rkn_error": "? ({err})",
+        "skipped": "skipped",
+        "lbl_inbound": "Inbound :25    : {value}",
+        "inbound_listening": "LISTENING locally - {banner}",
+        "inbound_not_listening": "NOT listening locally ({state})",
+        "no_banner": "(no banner)",
+        "lbl_outbound": "Outbound SMTP  :",
+        "st_ok": "OK",
+        "st_open": "open",
+        "st_open_no_banner": "open (no banner)",
+        "st_ok_tcp": "OK (tcp)",
+        "st_timeout": "timeout",
+        "st_refused": "refused",
+        "st_error": "error",
+        "menu_title": "netcheck — interactive mode",
+        "menu_header": "What do you want to check?",
+        "menu_scan": "Check an IP / range / subnet",
+        "menu_mail": "Check the mail server (run on the server)",
+        "menu_domain": "Check domain DNS (MX, SPF, DMARC, DKIM, PTR)",
+        "menu_lang_switch": "Сменить язык (Русский)",
+        "menu_exit": "Exit",
+        "prompt_choice": "Choice: ",
+        "prompt_invalid": "Invalid choice, try again.",
+        "prompt_targets": (
+            "IP, range or subnet (e.g. 000.000.000.000 or 000.000.000.0/24), Enter - back: "
+        ),
+        "prompt_domain": "Domain for MX/SPF/DMARC/DKIM (Enter - skip): ",
+        "prompt_domain_req": "Domain (e.g. example.com): ",
+        "prompt_ports": "Ports, comma-separated (Enter - 25,80,443): ",
+        "prompt_ip": "Server IP (Enter - auto-detect): ",
+        "prompt_selector": "DKIM selector (Enter - mail): ",
+        "prompt_domain_invalid": "Domain looks invalid (expected something like example.com).",
+    },
+}
+
+
+def set_lang(lang: str) -> None:
+    global _LANG
+    _LANG = lang if lang in STRINGS else "en"
+
+
+def get_lang() -> str:
+    return _LANG
+
+
+def detect_lang(argv: list[str]) -> str:
+    """Pick output language: last --ru/--en in argv, else system locale."""
+    chosen: str | None = None
+    for arg in argv:
+        if arg == "--ru":
+            chosen = "ru"
+        elif arg == "--en":
+            chosen = "en"
+    if chosen:
+        return chosen
+    env = " ".join(
+        os.environ.get(k, "") for k in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG")
+    ).lower()
+    if re.search(r"(^|[:_\-. ])ru([:_\-. ]|$)", env):
+        return "ru"
+    if sys.platform == "win32":
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            try:
+                if int(windll.kernel32.GetUserDefaultUILanguage()) == 0x0419:
+                    return "ru"
+            except Exception:  # noqa: BLE001
+                pass
+    return "en"
+
+
+def t(key: str, **kwargs: object) -> str:
+    table = STRINGS.get(_LANG, STRINGS["en"])
+    template = table.get(key) or STRINGS["en"].get(key) or key
+    if kwargs:
+        try:
+            return template.format(**kwargs)
+        except (KeyError, IndexError, ValueError):
+            return template
+    return template
 
 
 # --------------------------------------------------------------------------- targets
@@ -91,7 +368,7 @@ _HTTP_RE = re.compile(rb"HTTP/\d(?:\.\d)?\s+(\d{3})")
 def _valid_ipv4(text: str) -> str:
     m = _IPV4_RE.match(text)
     if not m or any(int(g) > 255 for g in m.groups()):
-        raise ValueError(f"invalid IPv4 address: {text}")
+        raise ValueError(t("err_invalid_ip", value=text))
     return text
 
 
@@ -103,15 +380,15 @@ def expand_target(text: str) -> list[str]:
         try:
             net = ipaddress.IPv4Network(text, strict=False)
         except ValueError as exc:
-            raise ValueError(f"invalid subnet: {text}") from exc
+            raise ValueError(t("err_invalid_subnet", value=text)) from exc
         if net.num_addresses > 1024:
-            raise ValueError(f"subnet too large (max /22): {text}")
+            raise ValueError(t("err_subnet_too_large", value=text))
         return [str(ip) for ip in net.hosts()]
     m = _RANGE_RE.match(text)
     if m:
         prefix, start, end = m.group(1), int(m.group(2)), int(m.group(3))
         if start > end or end > 255:
-            raise ValueError(f"invalid range: {text}")
+            raise ValueError(t("err_invalid_range", value=text))
         return [_valid_ipv4(f"{prefix}{n}") for n in range(start, end + 1)]
     return [_valid_ipv4(text)]
 
@@ -138,12 +415,16 @@ def parse_ports(text: str) -> list[int]:
         try:
             port = int(part)
         except ValueError as exc:
-            raise ValueError(f"invalid port: {part}") from exc
+            raise ValueError(t("err_invalid_port", value=part)) from exc
         if not 1 <= port <= 65535:
-            raise ValueError(f"invalid port: {part}")
+            raise ValueError(t("err_invalid_port", value=part))
         if port not in ports:
             ports.append(port)
     return ports
+
+
+def _looks_like_domain(text: str) -> bool:
+    return bool(_DOMAIN_RE.match(text.strip().rstrip(".")))
 
 
 def _subnet_key(ip: str) -> str:
@@ -245,13 +526,13 @@ def format_dnsbl(listed: list[str], refused: list[str]) -> tuple[str, list[str]]
     bad = [z for z in listed if z != UCE_L3]
     parts: list[str] = []
     if bad:
-        parts.append("LISTED: " + ",".join(short_zone(z) for z in bad))
+        parts.append(t("dnsbl_listed", zones=",".join(short_zone(z) for z in bad)))
     else:
-        parts.append("clean")
+        parts.append(t("dnsbl_clean"))
     if UCE_L3 in listed:
-        parts.append("UCE-L3 (whole-ASN, usually ignored)")
+        parts.append(t("dnsbl_uce3"))
     if "zen.spamhaus.org" in refused:
-        parts.append("spamhaus: query refused (inconclusive)")
+        parts.append(t("dnsbl_spamhaus_refused"))
     return "; ".join(parts), bad
 
 
@@ -419,7 +700,7 @@ def probe_port(ip: str, port: int, timeout: float = 3.0, service: str | None = N
 def print_domain_checks(
     domain: str, selector: str, target_ips: list[str], timeout: float = 5.0
 ) -> None:
-    print(f"== Domain check: {domain} (DKIM selector: {selector}) ==")
+    print(t("domain_header", domain=domain, selector=selector))
     mx_ans = doh_query(domain, "MX", timeout)
     mxs: list[tuple[int, str]] = []
     for rec in mx_ans.records:
@@ -432,41 +713,41 @@ def print_domain_checks(
         print("MX: " + ", ".join(f"{prio} {host}" for prio, host in mxs))
         for _prio, host in mxs:
             ips = a_lookup(host, timeout)
-            print(f"  {host} -> {', '.join(ips) if ips else 'NO A RECORD'}")
+            print(f"  {host} -> {', '.join(ips) if ips else t('no_a_record')}")
             for ip in ips:
                 mx_ips.append((host, ip))
     else:
         err = f" ({mx_ans.error})" if mx_ans.error else ""
-        print(f"MX: NONE/ERROR{err}")
+        print(t("mx_none", err=err))
 
-    spf = next((t for t in txt_lookup(domain, timeout) if t.lower().startswith("v=spf1")), None)
-    print(f"SPF: {spf if spf else 'MISSING'}")
+    spf = next((r for r in txt_lookup(domain, timeout) if r.lower().startswith("v=spf1")), None)
+    print(f"SPF: {spf if spf else t('missing')}")
     if spf:
         for ip in target_ips[:4]:
-            inc = "YES" if f"ip4:{ip}" in spf else "NO"
-            print(f"  explicit ip4:{ip} in SPF: {inc}")
+            inc = t("yes") if f"ip4:{ip}" in spf else t("no")
+            print(t("spf_include", ip=ip, yesno=inc))
 
     dmarc = next(
-        (t for t in txt_lookup("_dmarc." + domain, timeout) if t.lower().startswith("v=dmarc1")),
+        (r for r in txt_lookup("_dmarc." + domain, timeout) if r.lower().startswith("v=dmarc1")),
         None,
     )
-    print(f"DMARC: {dmarc if dmarc else 'MISSING'}")
+    print(f"DMARC: {dmarc if dmarc else t('missing')}")
 
     dkim_name = f"{selector}._domainkey.{domain}"
-    dkim = next((t for t in txt_lookup(dkim_name, timeout) if "dkim1" in t.lower()), None)
+    dkim = next((r for r in txt_lookup(dkim_name, timeout) if "dkim1" in r.lower()), None)
     if dkim:
         shown = dkim if len(dkim) <= 70 else f"{dkim[:70]}... ({len(dkim)} chars)"
-        print(f"DKIM {dkim_name}: present: {shown}")
+        print(t("dkim_present", name=dkim_name, shown=shown))
     else:
-        print(f"DKIM {dkim_name}: MISSING")
+        print(t("dkim_missing", name=dkim_name))
 
     for host, ip in mx_ips:
         ptr = ptr_lookup(ip, timeout)
         if ptr:
-            match = "YES" if ptr.lower() == host else "NO"
-            print(f"PTR {ip} -> {ptr} (matches MX host {host}: {match})")
+            yesno = t("yes") if ptr.lower() == host else t("no")
+            print(t("ptr_matches", ip=ip, ptr=ptr, host=host, yesno=yesno))
         else:
-            print(f"PTR {ip} -> none (MX host {host})")
+            print(t("ptr_none_mx", ip=ip, host=host))
 
 
 # --------------------------------------------------------------------------- scan
@@ -517,10 +798,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
         targets = parse_targets(args.targets)
         ports = [] if args.no_ports else parse_ports(args.ports)
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"{t('err_prefix')}{exc}", file=sys.stderr)
         return 2
     if not targets:
-        print("error: no targets", file=sys.stderr)
+        print(t("err_no_targets"), file=sys.stderr)
         return 2
 
     groups: dict[str, list[str]] = {}
@@ -532,9 +813,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
         for idx, (key, ips) in enumerate(groups.items()):
             query = f"{key}.0/24" if len(ips) > 1 else ips[0]
             info = rkn_check(query)
-            text = "?" if info["error"] else ("BLOCKED" if info["blocked"] else "clean")
+            code = "unknown" if info["error"] else ("blocked" if info["blocked"] else "clean")
             for ip in ips:
-                rkn_map[ip] = text
+                rkn_map[ip] = code
             if idx < len(groups) - 1:
                 time.sleep(0.9)
 
@@ -545,7 +826,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     def work(ip: str) -> dict[str, Any]:
         res = check_single(ip, ports, args.timeout, dnsbl=not args.no_dnsbl)
-        res["rkn"] = rkn_map.get(ip, "-")
+        res["rkn_code"] = rkn_map.get(ip, "unknown")
         res["geo"] = geo_map.get(_subnet_key(ip), "-")
         return res
 
@@ -559,27 +840,40 @@ def cmd_scan(args: argparse.Namespace) -> int:
         if r["ptr"]:
             ptr += " (ok)" if r["fwd_ok"] else " (fwd!)"
         bad = r["bl_bad"]
-        bl = "clean" if not bad else "LISTED(" + ",".join(short_zone(z) for z in bad) + ")"
+        bl = (
+            t("dnsbl_listed", zones=",".join(short_zone(z) for z in bad))
+            if bad
+            else t("dnsbl_clean")
+        )
         if r["uce3"]:
             bl += "+UCE3"
         ports_text = " ".join(
             f"{p}:{v.removeprefix('open:')}" for p, v in r["ports"].items()
         ) or "-"
         table_rows.append(
-            [r["ip"], _trunc(ptr, 36), _trunc(bl, 34), r["rkn"], r["geo"], ports_text]
+            [
+                r["ip"],
+                _trunc(ptr, 36),
+                _trunc(bl, 34),
+                t("rkn_" + r["rkn_code"]),
+                r["geo"],
+                ports_text,
+            ]
         )
         if bad:
-            notes.append(f"{r['ip']}: DNSBL listed in " + ", ".join(bad))
+            notes.append(t("note_dnsbl_listed", ip=r["ip"], zones=", ".join(bad)))
 
-    print_table(("IP", "PTR", "DNSBL", "RKN", "GEO", "PORTS"), table_rows)
+    print_table(
+        (t("hdr_ip"), t("hdr_ptr"), t("hdr_dnsbl"), t("hdr_rkn"), t("hdr_geo"), t("hdr_ports")),
+        table_rows,
+    )
     if any(r["uce3"] for r in rows):
-        notes.append(
-            "UCE3 = UCEPROTECT Level 3: lists the whole hosting ASN, normally ignored by mail servers"
-        )
+        notes.append(t("note_uce3"))
     if any("zen.spamhaus.org" in r["refused"] for r in rows):
-        notes.append("Spamhaus DNSBL query was refused (resolver not allowed) - inconclusive, not a listing")
+        notes.append(t("note_spamhaus"))
     if notes:
-        print("\nNotes:")
+        print()
+        print(t("notes_header"))
         for note in notes:
             print("  - " + note)
     if args.domain:
@@ -604,11 +898,11 @@ def check_outbound_smtp(timeout: float = 5.0) -> list[dict[str, Any]]:
             banner = _recv_some(sock, timeout)
             if banner:
                 detail = banner.decode("ascii", "replace").splitlines()[0][:60]
-                status = "OK" if banner.startswith(b"220") else "open"
+                status = "ok" if banner.startswith(b"220") else "open"
             else:
-                status = "open (no banner)"
+                status = "open_no_banner"
         else:
-            status = "OK (tcp)"
+            status = "ok_tcp"
         try:
             sock.close()
         except OSError:
@@ -620,47 +914,48 @@ def check_outbound_smtp(timeout: float = 5.0) -> list[dict[str, Any]]:
 def cmd_mail(args: argparse.Namespace) -> int:
     raw_ip = args.ip or discover_public_ip(args.timeout)
     if not raw_ip:
-        print("error: could not determine public IP, pass --ip <IP>", file=sys.stderr)
+        print(t("err_ip_unknown"), file=sys.stderr)
         return 2
     try:
         ip = _valid_ipv4(raw_ip.strip())
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"{t('err_prefix')}{exc}", file=sys.stderr)
         return 2
 
     ptr = ptr_lookup(ip, args.timeout)
     if ptr:
         fwd = a_lookup(ptr, args.timeout)
         if ip in fwd:
-            fwd_text = "forward resolves to IP: yes"
+            fwd_text = t("ptr_fwd_yes")
         else:
-            fwd_text = "forward MISMATCH: " + (",".join(fwd) or "no A")
+            fwd_text = t("ptr_fwd_mismatch", addrs=",".join(fwd) or t("no_a"))
         ptr_display = f"{ptr} ({fwd_text})"
     else:
-        ptr_display = "none"
+        ptr_display = t("ptr_none")
     hostname = socket.getfqdn()
     host_match = ptr is not None and hostname.rstrip(".").lower() == ptr.lower()
 
-    print(f"== Mail server check: {ip} ==")
-    print(f"PTR (rDNS)     : {ptr_display}")
-    print(f"Local hostname : {hostname} | matches PTR: {'YES' if host_match else 'NO'}")
+    print(t("mail_header", ip=ip))
+    print(t("lbl_ptr", value=ptr_display))
+    print(t("lbl_host", host=hostname, yesno=t("yes") if host_match else t("no")))
     print(f"GEO            : {geo_lookup(ip, args.timeout)}")
     if args.no_rkn:
-        print("RKN registry   : skipped")
+        print(t("lbl_rkn", value=t("skipped")))
     else:
         info = rkn_check(ip)
         if info["error"]:
-            print(f"RKN registry   : ? ({info['error']})")
+            rkn_text = t("rkn_error", err=info["error"])
         elif info["blocked"]:
-            print(f"RKN registry   : BLOCKED (subnets: {', '.join(info['subnets']) or 'n/a'})")
+            rkn_text = t("rkn_blocked_subnets", subnets=", ".join(info["subnets"]) or "n/a")
         else:
-            print("RKN registry   : clean")
+            rkn_text = t("rkn_clean")
+        print(t("lbl_rkn", value=rkn_text))
     if args.no_dnsbl:
-        print("DNSBL          : skipped")
+        print(t("lbl_dnsbl", value=t("skipped")))
     else:
         listed, refused = dnsbl_lookup(ip)
-        text, _bad = format_dnsbl(listed, refused)
-        print(f"DNSBL          : {text}")
+        dnsbl_text, _bad = format_dnsbl(listed, refused)
+        print(t("lbl_dnsbl", value=dnsbl_text))
 
     sock, state = _connect("127.0.0.1", 25, args.timeout)
     if sock is not None:
@@ -669,19 +964,22 @@ def cmd_mail(args: argparse.Namespace) -> int:
             sock.close()
         except OSError:
             pass
-        first = banner.decode("ascii", "replace").splitlines()[0][:70] if banner else "(no banner)"
-        print(f"Inbound :25    : LISTENING locally - {first}")
+        first = (
+            banner.decode("ascii", "replace").splitlines()[0][:70] if banner else t("no_banner")
+        )
+        print(t("lbl_inbound", value=t("inbound_listening", banner=first)))
     else:
-        print(f"Inbound :25    : NOT listening locally ({state})")
+        print(t("lbl_inbound", value=t("inbound_not_listening", state=state)))
 
     if args.no_outbound:
-        print("Outbound SMTP  : skipped")
+        print(t("lbl_outbound") + " " + t("skipped"))
     else:
-        print("Outbound SMTP  :")
+        print(t("lbl_outbound"))
         for row in check_outbound_smtp(args.timeout):
             dest = f"{row['host']}:{row['port']}"
             detail = f" - {row['detail']}" if row["detail"] else ""
-            print(f"  {dest:36s} {row['status']}{detail} ({row['ms']} ms)")
+            status = t("st_" + str(row["status"]))
+            print(f"  {dest:36s} {status}{detail} ({row['ms']} ms)")
 
     if args.domain:
         print()
@@ -689,48 +987,178 @@ def cmd_mail(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- interactive mode
+
+def _ask(key: str) -> str | None:
+    try:
+        return input(t(key)).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def _interactive_scan() -> None:
+    raw = _ask("prompt_targets")
+    if not raw:
+        return
+    try:
+        targets = parse_targets([raw])
+    except ValueError as exc:
+        print(f"{t('err_prefix')}{exc}")
+        return
+    domain = _ask("prompt_domain") or None
+    if domain and not _looks_like_domain(domain):
+        print(t("prompt_domain_invalid"))
+        domain = None
+    port_text = _ask("prompt_ports")
+    try:
+        ports = parse_ports(port_text) if port_text else parse_ports(DEFAULT_PORTS)
+    except ValueError as exc:
+        print(f"{t('err_prefix')}{exc}")
+        return
+    ns = argparse.Namespace(
+        targets=targets,
+        ports=",".join(str(p) for p in ports),
+        no_ports=False,
+        no_dnsbl=False,
+        no_rkn=False,
+        no_geo=False,
+        domain=domain,
+        dkim_selector=DEFAULT_DKIM_SELECTOR,
+        timeout=3.0,
+        workers=32,
+    )
+    cmd_scan(ns)
+    print()
+
+
+def _interactive_mail() -> None:
+    domain = _ask("prompt_domain") or None
+    if domain and not _looks_like_domain(domain):
+        print(t("prompt_domain_invalid"))
+        domain = None
+    ip = _ask("prompt_ip") or None
+    if ip:
+        try:
+            ip = _valid_ipv4(ip)
+        except ValueError as exc:
+            print(f"{t('err_prefix')}{exc}")
+            return
+    ns = argparse.Namespace(
+        ip=ip,
+        domain=domain,
+        dkim_selector=DEFAULT_DKIM_SELECTOR,
+        no_dnsbl=False,
+        no_rkn=False,
+        no_outbound=False,
+        timeout=5.0,
+    )
+    cmd_mail(ns)
+    print()
+
+
+def _interactive_domain() -> None:
+    domain = _ask("prompt_domain_req")
+    if not domain:
+        return
+    if not _looks_like_domain(domain):
+        print(t("prompt_domain_invalid"))
+        return
+    selector = _ask("prompt_selector") or DEFAULT_DKIM_SELECTOR
+    print()
+    print_domain_checks(domain, selector, [], 5.0)
+    print()
+
+
+def interactive() -> int:
+    """Menu-driven mode: ask what to check and prompt for the user's own values."""
+    print(t("menu_title"))
+    while True:
+        print()
+        print(t("menu_header"))
+        print("  1 - " + t("menu_scan"))
+        print("  2 - " + t("menu_mail"))
+        print("  3 - " + t("menu_domain"))
+        print("  L - " + t("menu_lang_switch"))
+        print("  0 - " + t("menu_exit"))
+        raw = _ask("prompt_choice")
+        if raw is None:
+            return 0
+        choice = raw.lower()
+        if choice in ("0", "q", "quit", "exit"):
+            return 0
+        if choice == "l":
+            set_lang("en" if get_lang() == "ru" else "ru")
+            continue
+        if choice == "1":
+            _interactive_scan()
+        elif choice == "2":
+            _interactive_mail()
+        elif choice == "3":
+            _interactive_domain()
+        else:
+            print(t("prompt_invalid"))
+
+
 # --------------------------------------------------------------------------- CLI
+
+def _add_lang_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ru", action="store_true", help=t("arg_ru"))
+    parser.add_argument("--en", action="store_true", help=t("arg_en"))
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="netcheck",
-        description="IP/subnet and mail-server diagnostics (stdlib only, no dependencies)",
+        description=t("app_desc"),
+        epilog=t("app_epilog"),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    _add_lang_flags(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sc = sub.add_parser("scan", help="check IP(s), range or CIDR from this machine")
+    sc = sub.add_parser("scan", help=t("cmd_scan_help"), description=t("cmd_scan_help"))
+    _add_lang_flags(sc)
+    sc.add_argument("targets", nargs="+", help=t("arg_targets"))
+    sc.add_argument("--ports", default=DEFAULT_PORTS, help=t("arg_ports"))
+    sc.add_argument("--no-ports", action="store_true", help=t("arg_no_ports"))
+    sc.add_argument("--no-dnsbl", action="store_true", help=t("arg_no_dnsbl"))
+    sc.add_argument("--no-rkn", action="store_true", help=t("arg_no_rkn"))
+    sc.add_argument("--no-geo", action="store_true", help=t("arg_no_geo"))
+    sc.add_argument("--domain", help=t("arg_domain"))
     sc.add_argument(
-        "targets", nargs="+", help="IP, a.b.c.d-e, CIDR (max /22) or comma-separated list"
+        "--dkim-selector", default=DEFAULT_DKIM_SELECTOR, help=t("arg_dkim_selector")
     )
-    sc.add_argument("--ports", default="25,80,443", help="TCP ports to probe (default: 25,80,443)")
-    sc.add_argument("--no-ports", action="store_true", help="skip TCP probing")
-    sc.add_argument("--no-dnsbl", action="store_true", help="skip DNSBL checks")
-    sc.add_argument("--no-rkn", action="store_true", help="skip RKN registry check (cheburcheck.ru)")
-    sc.add_argument("--no-geo", action="store_true", help="skip ipinfo.io lookup")
-    sc.add_argument("--domain", help="also check MX/SPF/DMARC/DKIM/PTR for this domain")
-    sc.add_argument("--dkim-selector", default="mail", help="DKIM selector (default: mail)")
-    sc.add_argument("--timeout", type=float, default=3.0, help="network timeout in seconds (default: 3)")
-    sc.add_argument("--workers", type=int, default=32, help="parallel workers (default: 32)")
+    sc.add_argument("--timeout", type=float, default=3.0, help=t("arg_timeout_scan"))
+    sc.add_argument("--workers", type=int, default=32, help=t("arg_workers"))
     sc.set_defaults(func=cmd_scan)
 
-    ml = sub.add_parser("mail", help="run ON the mail server: listener, PTR/hostname, outbound 25, DNS")
-    ml.add_argument("--ip", help="server public IP (default: auto-detect)")
-    ml.add_argument("--domain", help="mail domain for MX/SPF/DMARC/DKIM/PTR checks")
-    ml.add_argument("--dkim-selector", default="mail", help="DKIM selector (default: mail)")
-    ml.add_argument("--no-dnsbl", action="store_true", help="skip DNSBL checks")
-    ml.add_argument("--no-rkn", action="store_true", help="skip RKN registry check")
-    ml.add_argument("--no-outbound", action="store_true", help="skip outbound SMTP tests")
-    ml.add_argument("--timeout", type=float, default=5.0, help="network timeout in seconds (default: 5)")
+    ml = sub.add_parser("mail", help=t("cmd_mail_help"), description=t("cmd_mail_help"))
+    _add_lang_flags(ml)
+    ml.add_argument("--ip", help=t("arg_ip"))
+    ml.add_argument("--domain", help=t("arg_domain"))
+    ml.add_argument(
+        "--dkim-selector", default=DEFAULT_DKIM_SELECTOR, help=t("arg_dkim_selector")
+    )
+    ml.add_argument("--no-dnsbl", action="store_true", help=t("arg_no_dnsbl"))
+    ml.add_argument("--no-rkn", action="store_true", help=t("arg_no_rkn"))
+    ml.add_argument("--no-outbound", action="store_true", help=t("arg_no_outbound"))
+    ml.add_argument("--timeout", type=float, default=5.0, help=t("arg_timeout_mail"))
     ml.set_defaults(func=cmd_mail)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    set_lang(detect_lang(raw_argv))
+    rest = [a for a in raw_argv if a not in ("--ru", "--en")]
+    if not rest:
+        return interactive()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if hasattr(args, "workers") and args.workers < 1:
-        print("error: --workers must be >= 1", file=sys.stderr)
+        print(t("err_workers"), file=sys.stderr)
         return 2
     return int(args.func(args))
 

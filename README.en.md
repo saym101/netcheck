@@ -85,6 +85,16 @@ Replace `000.000.000.000` and `example.com` with your real IP and domain.
 
 ## Usage
 
+### Interactive mode (no arguments)
+
+```powershell
+python netcheck.py        # menu: choose what to check and enter your own values
+python netcheck.py --ru   # force Russian
+python netcheck.py --en   # force English
+```
+
+The script shows a menu (IP/range/subnet, mail server, domain DNS), then prompts for your values (address, domain, ports; Enter = default). Press `L` in the menu to switch the language on the fly. The default output language comes from the system locale; `--ru` / `--en` work both before and after the command (`python netcheck.py scan 000.000.000.000 --en`).
+
 ### Windows (PowerShell)
 
 ```powershell
@@ -113,6 +123,7 @@ python3 netcheck.py scan 000.000.000.0/24 --no-ports --no-dnsbl
 
 ### Options
 
+- `--ru` / `--en` — output language (Russian / English; default: system locale);
 - `--ports 25,80,443` / `--no-ports` — ports to probe or skip port probing;
 - `--no-dnsbl`, `--no-rkn`, `--no-geo` — skip individual checks;
 - `--workers N` — parallelism for ranges (default: 32);

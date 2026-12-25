@@ -1,9 +1,17 @@
 import socket
 import threading
+from collections.abc import Iterator
 
 import pytest
 
 import netcheck as nc
+
+
+@pytest.fixture(autouse=True)
+def _default_lang() -> Iterator[None]:
+    nc.set_lang("en")
+    yield
+    nc.set_lang("en")
 
 
 def test_parse_single_ip() -> None:
@@ -110,3 +118,77 @@ def test_probe_port_closed_is_refused() -> None:
     sock.close()
     # Windows may silently drop instead of RST on a closed port, so both are valid.
     assert nc.probe_port("127.0.0.1", port, 0.5) in ("refused", "timeout")
+
+
+def test_i18n_dicts_have_same_keys() -> None:
+    assert set(nc.STRINGS["ru"]) == set(nc.STRINGS["en"])
+    assert all(nc.STRINGS["ru"][k] and nc.STRINGS["en"][k] for k in nc.STRINGS["en"])
+
+
+def test_t_switches_language() -> None:
+    nc.set_lang("ru")
+    assert nc.t("yes") == "ДА"
+    nc.set_lang("en")
+    assert nc.t("yes") == "YES"
+    assert nc.t("spf_include", ip="203.0.113.10", yesno="NO") == "  explicit ip4:203.0.113.10 in SPF: NO"
+
+
+def test_detect_lang_flags() -> None:
+    assert nc.detect_lang(["scan", "203.0.113.10", "--ru"]) == "ru"
+    assert nc.detect_lang(["--en", "scan", "203.0.113.10"]) == "en"
+    assert nc.detect_lang(["--ru", "--en"]) == "en"
+
+
+def test_parser_accepts_lang_flags_after_subcommand() -> None:
+    parser = nc.build_parser()
+    args = parser.parse_args(["scan", "203.0.113.10", "--en", "--no-ports"])
+    assert args.targets == ["203.0.113.10"]
+    assert args.no_ports is True
+    args = parser.parse_args(["mail", "--ru", "--no-outbound"])
+    assert args.no_outbound is True
+
+
+def test_interactive_scan_ru(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nc.set_lang("ru")
+    calls: list[object] = []
+
+    def fake_scan(ns: object) -> int:
+        calls.append(ns)
+        return 0
+
+    monkeypatch.setattr(nc, "cmd_scan", fake_scan)
+    answers = iter(["1", "203.0.113.10", "example.com", "", "0"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    assert nc.interactive() == 0
+    assert len(calls) == 1
+    ns = calls[0]
+    assert getattr(ns, "targets") == ["203.0.113.10"]
+    assert getattr(ns, "domain") == "example.com"
+    assert getattr(ns, "ports") == "25,80,443"
+    assert "Проверить IP" in capsys.readouterr().out
+
+
+def test_interactive_lang_switch(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    nc.set_lang("en")
+    answers = iter(["l", "0"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    assert nc.interactive() == 0
+    out = capsys.readouterr().out
+    assert "What do you want to check?" in out
+    assert "Что проверяем?" in out
+
+
+def test_main_no_args_goes_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
+    called: list[bool] = []
+
+    def fake_interactive() -> int:
+        called.append(True)
+        return 0
+
+    monkeypatch.setattr(nc, "interactive", fake_interactive)
+    assert nc.main([]) == 0
+    assert called == [True]
