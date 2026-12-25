@@ -37,7 +37,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 UA = f"netcheck/{VERSION}"
 
 DEFAULT_DKIM_SELECTOR = "mail"
@@ -127,6 +127,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "arg_workers": "число параллельных проверок для диапазона (по умолчанию: 64)",
         "arg_ping": "сколько ping-попыток перед проверкой; 0 — выключить ping-предпроверку (по умолчанию: 3)",
         "arg_ping_timeout": "таймаут одной ping-попытки, сек (по умолчанию: 0.8)",
+        "arg_check_host": (
+            "дополнительно проверить с внешних узлов check-host.net "
+            "(ru1-ru4, de1, nl2); только для одного адреса"
+        ),
         "arg_ip": "публичный IP сервера (по умолчанию определяется автоматически)",
         "arg_no_outbound": "не проверять исходящий SMTP",
         "arg_ru": "вывод на русском (--ru)",
@@ -152,6 +156,45 @@ STRINGS: dict[str, dict[str, str]] = {
         "prog_dom_dmarc": "Домен {domain}: проверяю DMARC...",
         "prog_dom_dkim": "Домен {domain}: проверяю DKIM ({selector})...",
         "prog_dom_ptr": "Домен {domain}: проверяю PTR для MX...",
+        "prog_dom_dns": "Домен {domain}: сравниваю DNS (локальный и DoH)...",
+        "prog_dom_sni": "Домен {domain}: проверяю SNI/Host на {ip}...",
+        "warn_icmp_spoofed": (
+            "ICMP отвечает на несуществующий адрес (ping подменяется) — "
+            "ping-предпроверка отключена"
+        ),
+        "dns_cmp_doh": "DNS DoH (dns.google): {ips}",
+        "dns_cmp_sys": "DNS системный резолвер: {ips}",
+        "dns_cmp_sys_timeout": "DNS системный резолвер: нет ответа (таймаут)",
+        "dns_cmp_match": "  DNS: ответы совпадают",
+        "dns_cmp_mismatch": "  DNS: ответы НЕ совпадают — возможна подмена/блокировка DNS",
+        "dns_cmp_local_empty": (
+            "  DNS: локальный резолвер не вернул адрес, DoH вернул — возможна DNS-блокировка"
+        ),
+        "sni_title": "SNI/Host-проверка {domain} через {ip}:",
+        "sni_http80": "  HTTP :80 с Host: {host} -> {result}",
+        "sni_tls443": "  TLS :443 с SNI {domain} -> {result}",
+        "sni_https": "  HTTPS :443 с SNI {domain} -> {result}",
+        "sni_tls443_nosni": "  TLS :443 без SNI -> {result}",
+        "sni_block_suspect": "  Похоже на блокировку по SNI: без SNI работает, с SNI — нет",
+        "sni_no_a": "SNI/Host-проверка: нет A-записи у домена — пропущено",
+        "ch_header": "== Внешняя проверка (check-host.net): {ip} ==",
+        "ch_col_http": "HTTP :80",
+        "ch_col_tcp": "TCP :{port}",
+        "ch_error": "check-host недоступен или не принял запрос ({err})",
+        "ch_only_single": (
+            "внешняя проверка check-host.net возможна только для одного адреса — пропущена"
+        ),
+        "ch_wait": "Ожидаю ответы внешних узлов (ru1-ru4, de1, nl2), до ~25 с...",
+        "why_ext_ru_blocked": (
+            "внешние узлы: из РФ (ru1-ru4) не отвечает, снаружи отвечает — "
+            "похоже на блокировку на РФ-пути"
+        ),
+        "fact_ext_all_ok": "внешние узлы (ru1-ru4, de1, nl2): сервер доступен со всех",
+        "fact_ext_ok_count": (
+            "внешние узлы: сервер доступен с {ok}/{answered} (часть узлов API не ответила)"
+        ),
+        "why_ext_partial": "внешние узлы: доступен с {ok}/{total} (не отвечают: {fails})",
+        "mx_null": "null MX (.) — домен не принимает почту",
         "prog_pubip": "Определяю публичный IP...",
         "prog_mail_ptr": "Проверяю PTR и hostname...",
         "prog_mail_local25": "Проверяю локальный порт 25...",
@@ -270,9 +313,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "prompt_domain_mail": "Домен для MX/SPF/DKIM/PTR (Enter — пропустить): ",
         "prompt_domain_req": "Домен (например, example.com): ",
         "prompt_ports": (
-            "Порты через запятую (Enter — 22,25,80,443; SSH на другом порту — добавь его в список): "
+            "Порты через запятую (Enter — 22,25,80,443; свежий сервер/только SSH — введи 22 или "
+            "22,22057; 0 — не проверять порты): "
         ),
         "prompt_ping": "Ping-попыток перед проверкой (Enter — 3, 0 — выключить): ",
+        "prompt_checkhost": (
+            "Проверить с внешних узлов check-host.net (РФ ru1-ru4 + de/nl)? (y — да, Enter — нет): "
+        ),
         "prompt_ip": "IP сервера (Enter — определить автоматически): ",
         "prompt_selector": "Селектор DKIM (Enter — mail): ",
         "prompt_domain_invalid": "Домен выглядит некорректно (нужно что-то вроде example.com).",
@@ -298,6 +345,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "arg_workers": "parallel workers for a range (default: 64)",
         "arg_ping": "ping attempts before checking; 0 disables the ping pre-check (default: 3)",
         "arg_ping_timeout": "timeout of one ping attempt, seconds (default: 0.8)",
+        "arg_check_host": (
+            "also check from external check-host.net nodes "
+            "(ru1-ru4, de1, nl2); single address only"
+        ),
         "arg_ip": "server public IP (default: auto-detect)",
         "arg_no_outbound": "skip outbound SMTP tests",
         "arg_ru": "Russian output (--ru)",
@@ -323,6 +374,43 @@ STRINGS: dict[str, dict[str, str]] = {
         "prog_dom_dmarc": "Domain {domain}: checking DMARC...",
         "prog_dom_dkim": "Domain {domain}: checking DKIM ({selector})...",
         "prog_dom_ptr": "Domain {domain}: checking PTR for MX...",
+        "prog_dom_dns": "Domain {domain}: comparing DNS (local vs DoH)...",
+        "prog_dom_sni": "Domain {domain}: checking SNI/Host on {ip}...",
+        "warn_icmp_spoofed": (
+            "ICMP replies for a non-existent address (ping is spoofed) - "
+            "ping pre-check disabled"
+        ),
+        "dns_cmp_doh": "DNS DoH (dns.google): {ips}",
+        "dns_cmp_sys": "DNS system resolver: {ips}",
+        "dns_cmp_sys_timeout": "DNS system resolver: no answer (timeout)",
+        "dns_cmp_match": "  DNS: answers match",
+        "dns_cmp_mismatch": "  DNS: answers DIFFER - possible DNS spoofing/blocking",
+        "dns_cmp_local_empty": (
+            "  DNS: local resolver returned no address, DoH did - possible DNS blocking"
+        ),
+        "sni_title": "SNI/Host check for {domain} via {ip}:",
+        "sni_http80": "  HTTP :80 with Host: {host} -> {result}",
+        "sni_tls443": "  TLS :443 with SNI {domain} -> {result}",
+        "sni_https": "  HTTPS :443 with SNI {domain} -> {result}",
+        "sni_tls443_nosni": "  TLS :443 without SNI -> {result}",
+        "sni_block_suspect": "  Looks like SNI blocking: works without SNI, fails with SNI",
+        "sni_no_a": "SNI/Host check: no A record for the domain - skipped",
+        "ch_header": "== External check (check-host.net): {ip} ==",
+        "ch_col_http": "HTTP :80",
+        "ch_col_tcp": "TCP :{port}",
+        "ch_error": "check-host unavailable or rejected the request ({err})",
+        "ch_only_single": "external check-host.net check is available for a single address only - skipped",
+        "ch_wait": "Waiting for external nodes (ru1-ru4, de1, nl2), up to ~25 s...",
+        "why_ext_ru_blocked": (
+            "external nodes: RU (ru1-ru4) fail, foreign OK - "
+            "looks like blocking on the RU path"
+        ),
+        "fact_ext_all_ok": "external nodes (ru1-ru4, de1, nl2): host reachable from all",
+        "fact_ext_ok_count": (
+            "external nodes: host reachable from {ok}/{answered} (some API nodes did not answer)"
+        ),
+        "why_ext_partial": "external nodes: reachable from {ok}/{total} (failing: {fails})",
+        "mx_null": "null MX (.) - domain does not accept mail",
         "prog_pubip": "Detecting public IP...",
         "prog_mail_ptr": "Checking PTR and hostname...",
         "prog_mail_local25": "Checking local port 25...",
@@ -444,9 +532,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "prompt_domain_mail": "Domain for MX/SPF/DKIM/PTR (Enter - skip): ",
         "prompt_domain_req": "Domain (e.g. example.com): ",
         "prompt_ports": (
-            "Ports, comma-separated (Enter - 22,25,80,443; add a custom SSH port to the list): "
+            "Ports, comma-separated (Enter - 22,25,80,443; fresh server/SSH only - enter 22 or "
+            "22,22057; 0 - skip port checks): "
         ),
         "prompt_ping": "Ping attempts before checking (Enter - 3, 0 - disable): ",
+        "prompt_checkhost": (
+            "Check from external check-host.net nodes (RU ru1-ru4 + de/nl)? (y - yes, Enter - no): "
+        ),
         "prompt_ip": "Server IP (Enter - auto-detect): ",
         "prompt_selector": "DKIM selector (Enter - mail): ",
         "prompt_domain_invalid": "Domain looks invalid (expected something like example.com).",
@@ -1010,8 +1102,13 @@ def ping_host(ip: str, attempts: int = 3, timeout: float = 0.8) -> bool | None:
     return False
 
 
+def icmp_is_spoofed(timeout: float = 0.5) -> bool:
+    """True if ping to TEST-NET-1 (192.0.2.1) gets a reply - ICMP is intercepted."""
+    return ping_host("192.0.2.1", attempts=1, timeout=timeout) is True
+
+
 class Reporter:
-    """Thread-safe progress printer: '[ * ] ...' messages."""
+    """Thread-safe progress printer: '[*] ...' and '[!] ...' messages."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -1019,6 +1116,10 @@ class Reporter:
     def say(self, key: str, **kwargs: object) -> None:
         with self._lock:
             print("[*] " + t(key, **kwargs), flush=True)
+
+    def warn(self, key: str, **kwargs: object) -> None:
+        with self._lock:
+            print("[!] " + t(key, **kwargs), flush=True)
 
 
 def port_state(value: str) -> tuple[str, str]:
@@ -1081,7 +1182,7 @@ def evaluate_ip(row: dict[str, Any]) -> dict[str, Any]:
         info.append(t("why_uce3"))
 
     if not row["ptr"]:
-        warn.append(t("why_ptr_missing"))
+        info.append(t("why_ptr_missing"))
     elif row["fwd_ok"] is False:
         warn.append(t("why_ptr_mismatch"))
     else:
@@ -1150,7 +1251,98 @@ def format_verdict(evaluation: dict[str, Any]) -> str:
     return f"{label}: {advice}"
 
 
-# --------------------------------------------------------------------------- domain checks
+# --------------------------------------------------------------------------- domain checks / access
+
+def _system_a(host: str, timeout: float = 3.0) -> list[str] | None:
+    """Resolve A via the system resolver with a hard wait limit (daemon thread).
+
+    Returns list of IPv4 addresses, [] if the resolver answered "no address",
+    or None if the resolver did not answer within timeout.
+    """
+    result: list[str] = []
+
+    def run() -> None:
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET)
+            result.extend(sorted({str(item[4][0]) for item in infos}))
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        return None
+    return result
+
+
+def _http_host_probe(ip: str, port: int, host: str, timeout: float) -> str:
+    """HTTP request to ip:port with a custom Host header (checks Host-based filtering)."""
+    sock, state = _connect(ip, port, timeout)
+    if sock is None:
+        return state
+    try:
+        req = f"GET / HTTP/1.0\r\nHost: {host}\r\nUser-Agent: {UA}\r\n\r\n".encode()
+        if not _send_quiet(sock, req):
+            return "send-error"
+        try:
+            data = sock.recv(1024)
+        except (socket.timeout, TimeoutError):
+            return "tcp-only"
+        except ConnectionResetError:
+            return "reset"
+        except OSError:
+            return "recv-error"
+        if not data:
+            return "closed"
+        code = _http_status_from_response(data)
+        return f"http={code}" if code else "data"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _tls_sni_probe(
+    ip: str, port: int, sni: str | None, timeout: float, send_http: bool = False
+) -> str:
+    """TLS handshake to ip:port with (or without) SNI; optionally send HTTP GET."""
+    sock, state = _connect(ip, port, timeout)
+    if sock is None:
+        return state
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        tls = ctx.wrap_socket(sock, server_hostname=sni or None)
+    except (socket.timeout, TimeoutError):
+        return "tcp-only(tls)"
+    except ssl.SSLError:
+        return "tls-error"
+    except ConnectionResetError:
+        return "reset(tls)"
+    except OSError:
+        return "tls-error"
+    try:
+        if not send_http:
+            return "tls"
+        req = f"GET / HTTP/1.0\r\nHost: {sni or ip}\r\nUser-Agent: {UA}\r\n\r\n".encode()
+        try:
+            tls.sendall(req)
+            data = tls.recv(1024)
+        except (socket.timeout, TimeoutError):
+            return "tls-no-http"
+        except OSError:
+            return "tls-recv-error"
+        code = _http_status_from_response(data)
+        return f"tls+http={code}" if code else ("tls+data" if data else "tls+closed")
+    finally:
+        try:
+            tls.close()
+        except OSError:
+            pass
+
 
 def print_domain_checks(
     domain: str,
@@ -1167,12 +1359,16 @@ def print_domain_checks(
     for rec in mx_ans.records:
         parts = rec.split()
         if len(parts) == 2 and parts[0].isdigit():
-            mxs.append((int(parts[0]), parts[1].rstrip(".").lower()))
+            host = "" if parts[1] == "." else parts[1].rstrip(".").lower()
+            mxs.append((int(parts[0]), host))
     mxs.sort()
     mx_ips: list[tuple[str, str]] = []
     if mxs:
-        print("MX: " + ", ".join(f"{prio} {host}" for prio, host in mxs))
+        print("MX: " + ", ".join(f"{prio} {host or '.'}" for prio, host in mxs))
         for _prio, host in mxs:
+            if not host:
+                print("  " + t("mx_null"))
+                continue
             ips = a_lookup(host, timeout)
             print(f"  {host} -> {', '.join(ips) if ips else t('no_a_record')}")
             for ip in ips:
@@ -1217,6 +1413,252 @@ def print_domain_checks(
             print(t("ptr_matches", ip=ip, ptr=ptr, host=host, yesno=yesno))
         else:
             print(t("ptr_none_mx", ip=ip, host=host))
+
+    if reporter:
+        reporter.say("prog_dom_dns", domain=domain)
+    doh_ips = a_lookup(domain, timeout)
+    sys_ips = _system_a(domain, min(timeout, 3.0))
+    print(t("dns_cmp_doh", ips=", ".join(doh_ips) or "-"))
+    if sys_ips is None:
+        print(t("dns_cmp_sys_timeout"))
+    else:
+        print(t("dns_cmp_sys", ips=", ".join(sys_ips) or "-"))
+        if doh_ips and set(doh_ips) == set(sys_ips):
+            print(t("dns_cmp_match"))
+        elif doh_ips and not sys_ips:
+            print(t("dns_cmp_local_empty"))
+        elif doh_ips and set(doh_ips) != set(sys_ips):
+            print(t("dns_cmp_mismatch"))
+
+    if not doh_ips:
+        print(t("sni_no_a"))
+    else:
+        target = doh_ips[0]
+        if reporter:
+            reporter.say("prog_dom_sni", domain=domain, ip=target)
+        print(t("sni_title", domain=domain, ip=target))
+        http_res = _http_host_probe(target, 80, domain, timeout)
+        print(t("sni_http80", host=domain, result=http_res))
+        tls_sni = _tls_sni_probe(target, 443, domain, timeout)
+        print(t("sni_tls443", domain=domain, result=tls_sni))
+        if tls_sni == "tls":
+            web = _tls_sni_probe(target, 443, domain, timeout, send_http=True)
+            print(t("sni_https", domain=domain, result=web))
+        tls_nosni = _tls_sni_probe(target, 443, None, timeout)
+        print(t("sni_tls443_nosni", result=tls_nosni))
+        if tls_nosni == "tls" and tls_sni != "tls":
+            print(t("sni_block_suspect"))
+
+
+# --------------------------------------------------------------------------- external check-host.net
+
+CHECKHOST_URL = "https://check-host.net"
+CHECKHOST_NODES = (
+    "ru1.node.check-host.net",
+    "ru2.node.check-host.net",
+    "ru3.node.check-host.net",
+    "ru4.node.check-host.net",
+    "de1.node.check-host.net",
+    "nl2.node.check-host.net",
+)
+
+
+def _ch_request(kind: str, host: str, timeout: float = 8.0) -> str | None:
+    params = [("host", host)] + [("node", node) for node in CHECKHOST_NODES]
+    url = f"{CHECKHOST_URL}/check-{kind}?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        rid = str(data.get("request_id") or "")
+        return rid or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ch_result(request_id: str, timeout: float = 8.0) -> dict[str, Any]:
+    req = urllib.request.Request(
+        f"{CHECKHOST_URL}/check-result/{request_id}",
+        headers={"Accept": "application/json", "User-Agent": UA},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return dict(json.loads(resp.read().decode("utf-8", "replace")))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _ch_format_http(value: Any) -> str:
+    if not value:
+        return "n/a"
+    try:
+        item = value[0]
+        if item[0]:
+            code = item[3] if len(item) > 3 else ""
+            return f"OK {code} ({item[1]:.2f}s)"
+        text = str(item[2])
+        if "refused" in text.lower():
+            return "CLOSED (refused)"
+        return f"FAIL: {text}"
+    except Exception:  # noqa: BLE001
+        return str(value)[:40]
+
+
+def _ch_format_tcp(value: Any) -> str:
+    if not value:
+        return "n/a"
+    try:
+        item = value[0]
+        if "time" in item:
+            return f"OPEN ({item['time']:.2f}s)"
+        if "error" in item:
+            text = str(item["error"])
+            if "refused" in text.lower():
+                return "CLOSED (refused)"
+            return f"FAIL: {text}"
+        return str(item)[:40]
+    except Exception:  # noqa: BLE001
+        return str(value)[:40]
+
+
+def _ch_status(kind: str, value: Any) -> str:
+    """Classify a check-host node answer: ok / refused / timeout / fail / unknown."""
+    if not value:
+        return "unknown"
+    try:
+        item = value[0]
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if kind == "http":
+        try:
+            if item[0]:
+                return "ok"
+            text = str(item[2]).lower()
+        except Exception:  # noqa: BLE001
+            return "unknown"
+    else:
+        try:
+            if "time" in item:
+                return "ok"
+            text = str(item.get("error", "")).lower()
+        except Exception:  # noqa: BLE001
+            return "unknown"
+    if "refused" in text:
+        return "refused"
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    return "fail"
+
+
+def _ch_ok(kind: str, value: Any) -> bool:
+    return _ch_status(kind, value) == "ok"
+
+
+def checkhost_check(
+    ip: str, ports: list[int], timeout: float = 8.0, max_wait: float = 30.0
+) -> dict[str, Any]:
+    """Ask check-host.net nodes (RU + DE/NL) to test HTTP :80 and one TCP port."""
+    ids: dict[str, str] = {}
+    tcp_port: int | None = None
+    if 80 in ports or not ports:
+        rid = _ch_request("http", f"http://{ip}/", timeout)
+        if rid:
+            ids["http"] = rid
+    non80 = [p for p in ports if p != 80]
+    if non80:
+        tcp_port = non80[0]
+        rid = _ch_request("tcp", f"{ip}:{tcp_port}", timeout)
+        if rid:
+            ids[f"tcp:{tcp_port}"] = rid
+    if not ids:
+        return {"error": "request failed"}
+    results: dict[str, dict[str, Any]] = {}
+    pending = set(ids)
+    deadline = time.monotonic() + max_wait
+    while pending and time.monotonic() < deadline:
+        time.sleep(1.0)
+        for key in list(pending):
+            res = _ch_result(ids[key], timeout)
+            if res and all(res.get(n) is not None for n in CHECKHOST_NODES):
+                results[key] = res
+                pending.discard(key)
+    for key in list(pending):
+        res = _ch_result(ids[key], timeout)
+        if res:
+            results[key] = res
+    out: dict[str, Any] = {
+        "http": results.get("http"),
+        "tcp_port": tcp_port,
+        "tcp": results.get(f"tcp:{tcp_port}") if tcp_port is not None else None,
+        "error": None,
+    }
+    return out
+
+
+def print_checkhost(ip: str, ext: dict[str, Any]) -> None:
+    print()
+    print(t("ch_header", ip=ip))
+    if ext.get("error"):
+        print(t("ch_error", err=ext["error"]))
+        return
+    headers = ["Node"]
+    http_res: dict[str, Any] = ext.get("http") or {}
+    tcp_res: dict[str, Any] = ext.get("tcp") or {}
+    tcp_port = ext.get("tcp_port")
+    if ext.get("http") is not None:
+        headers.append(t("ch_col_http"))
+    if tcp_port is not None and ext.get("tcp") is not None:
+        headers.append(t("ch_col_tcp", port=str(tcp_port)))
+    rows: list[list[str]] = []
+    for node in CHECKHOST_NODES:
+        short = node.split(".")[0]
+        row = [short]
+        if ext.get("http") is not None:
+            row.append(_ch_format_http(http_res.get(node)))
+        if tcp_port is not None and ext.get("tcp") is not None:
+            row.append(_ch_format_tcp(tcp_res.get(node)))
+        rows.append(row)
+    print_table(tuple(headers), rows)
+
+
+def evaluate_external(ext: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """Return (bad, warn, good) verdict parts from external check-host results."""
+    kind = ""
+    data: dict[str, Any] = {}
+    if ext.get("http"):
+        kind, data = "http", ext["http"]
+    elif ext.get("tcp"):
+        kind, data = "tcp", ext["tcp"]
+    if not kind:
+        return [], [], []
+    statuses = {n: _ch_status(kind, data.get(n)) for n in CHECKHOST_NODES}
+    answered = [n for n, s in statuses.items() if s != "unknown"]
+    reachable = [n for n, s in statuses.items() if s in ("ok", "refused")]
+    if not answered:
+        return [], [], []
+    ru_nodes = [n for n in CHECKHOST_NODES if n.startswith("ru")]
+    other_nodes = [n for n in CHECKHOST_NODES if not n.startswith("ru")]
+    ru_answered = [n for n in ru_nodes if n in answered]
+    other_answered = [n for n in other_nodes if n in answered]
+    ru_reach = [n for n in ru_nodes if n in reachable]
+    other_reach = [n for n in other_nodes if n in reachable]
+    if ru_answered and other_answered and not ru_reach and other_reach:
+        return [t("why_ext_ru_blocked")], [], []
+    if len(reachable) == len(answered):
+        if len(answered) == len(CHECKHOST_NODES):
+            return [], [], [t("fact_ext_all_ok")]
+        return [], [], [
+            t("fact_ext_ok_count", ok=str(len(reachable)), answered=str(len(answered)))
+        ]
+    fails = [n.split(".")[0] for n in answered if n not in reachable]
+    return [], [
+        t(
+            "why_ext_partial",
+            ok=str(len(reachable)),
+            total=str(len(answered)),
+            fails=", ".join(fails),
+        )
+    ], []
 
 
 # --------------------------------------------------------------------------- scan
@@ -1318,6 +1760,9 @@ def cmd_scan(args: argparse.Namespace) -> int:
     ports_text = ",".join(str(p) for p in ports) if ports else "-"
     ping_attempts = max(0, int(args.ping)) if (ports and not args.no_ports) else 0
     ping_timeout = max(0.1, float(args.ping_timeout))
+    if ping_attempts and icmp_is_spoofed(0.5):
+        rep.warn("warn_icmp_spoofed")
+        ping_attempts = 0
     if ping_attempts and not single:
         rep.say("prog_ping", count=str(ping_attempts))
     progress_lock = threading.Lock()
@@ -1411,6 +1856,23 @@ def cmd_scan(args: argparse.Namespace) -> int:
         for note in notes:
             print("  - " + note)
     evaluations = [(r["ip"], evaluate_ip(r)) for r in rows]
+    if getattr(args, "check_host", False):
+        if len(targets) == 1:
+            rep.say("ch_wait")
+            ext = checkhost_check(targets[0], ports, args.timeout)
+            print_checkhost(targets[0], ext)
+            if not ext.get("error"):
+                ext_bad, ext_warn, ext_good = evaluate_external(ext)
+                ev = evaluations[0][1]
+                ev["bad"] += ext_bad
+                ev["warn"] += ext_warn
+                ev["good"] += ext_good
+                if ext_bad:
+                    ev["grade"] = "bad"
+                elif ext_warn and ev["grade"] == "good":
+                    ev["grade"] = "warn"
+        else:
+            rep.warn("ch_only_single")
     if args.domain:
         print()
         print_domain_checks(args.domain, args.dkim_selector, targets[:4], args.timeout, reporter=rep)
@@ -1648,23 +2110,36 @@ def _interactive_scan() -> None:
         print(f"{t('err_prefix')}{exc}")
         return
     port_text = _ask("prompt_ports")
+    no_ports = False
+    ports: list[int]
     try:
-        ports = parse_ports(port_text) if port_text else parse_ports(DEFAULT_PORTS)
+        if port_text == "0":
+            ports = []
+            no_ports = True
+        else:
+            ports = parse_ports(port_text) if port_text else parse_ports(DEFAULT_PORTS)
     except ValueError as exc:
         print(f"{t('err_prefix')}{exc}")
         return
-    ping_text = _ask("prompt_ping")
-    if ping_text:
-        if not ping_text.isdigit():
-            print(t("prompt_invalid"))
-            return
-        ping_attempts = min(int(ping_text), 20)
-    else:
-        ping_attempts = 3
+    ping_attempts = 0
+    if ports:
+        ping_text = _ask("prompt_ping")
+        if ping_text:
+            if not ping_text.isdigit():
+                print(t("prompt_invalid"))
+                return
+            ping_attempts = min(int(ping_text), 20)
+        else:
+            ping_attempts = 3
+    check_host = False
+    if len(targets) == 1:
+        ext_text = _ask("prompt_checkhost")
+        if ext_text and ext_text.strip().lower() in ("y", "yes", "д", "да", "1"):
+            check_host = True
     ns = argparse.Namespace(
         targets=targets,
         ports=",".join(str(p) for p in ports),
-        no_ports=False,
+        no_ports=no_ports,
         no_dnsbl=False,
         no_rkn=False,
         no_geo=False,
@@ -1674,6 +2149,7 @@ def _interactive_scan() -> None:
         ping=ping_attempts,
         ping_timeout=0.8,
         workers=64,
+        check_host=check_host,
     )
     cmd_scan(ns)
     print()
@@ -1780,6 +2256,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--timeout", type=float, default=3.0, help=t("arg_timeout_scan"))
     sc.add_argument("--ping", type=int, default=3, help=t("arg_ping"))
     sc.add_argument("--ping-timeout", type=float, default=0.8, help=t("arg_ping_timeout"))
+    sc.add_argument("--check-host", action="store_true", help=t("arg_check_host"))
     sc.add_argument("--workers", type=int, default=64, help=t("arg_workers"))
     sc.set_defaults(func=cmd_scan)
 

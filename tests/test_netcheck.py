@@ -161,7 +161,7 @@ def test_interactive_scan_ru(
         return 0
 
     monkeypatch.setattr(nc, "cmd_scan", fake_scan)
-    answers = iter(["1", "203.0.113.10", "", "", "0"])
+    answers = iter(["1", "203.0.113.10", "", "", "", "0"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
     assert nc.interactive() == 0
     assert len(calls) == 1
@@ -170,7 +170,26 @@ def test_interactive_scan_ru(
     assert getattr(ns, "domain") is None
     assert getattr(ns, "ports") == "22,25,80,443"
     assert getattr(ns, "ping") == 3
+    assert getattr(ns, "check_host") is False
     assert "Проверить IP" in capsys.readouterr().out
+
+
+def test_interactive_scan_skip_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+
+    def fake_scan(ns: object) -> int:
+        calls.append(ns)
+        return 0
+
+    monkeypatch.setattr(nc, "cmd_scan", fake_scan)
+    # menu 1 -> target -> ports "0" (skip) -> check-host "" (no) -> menu exit 0
+    answers = iter(["1", "203.0.113.10", "0", "", "0"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    assert nc.interactive() == 0
+    ns = calls[0]
+    assert getattr(ns, "no_ports") is True
+    assert getattr(ns, "ports") == ""
+    assert getattr(ns, "ping") == 0
 
 
 def test_interactive_lang_switch(
@@ -279,6 +298,9 @@ def test_evaluate_ip_info_warn_and_nodata() -> None:
     assert any("UCEPROTECT" in i for i in ev["info"])
     assert any("UCEPROTECT" in i for i in [nc.format_verdict(ev)])
     ev = nc.evaluate_ip(_row(ptr=None, fwd_ok=None))
+    assert ev["grade"] == "good"
+    assert any("PTR" in i for i in ev["info"])
+    ev = nc.evaluate_ip(_row(ptr="mail.example.com", fwd_ok=False))
     assert ev["grade"] == "warn"
     ev = nc.evaluate_ip(_row(ports={80: "timeout", 443: "timeout"}, ptr=None, fwd_ok=None))
     assert ev["grade"] == "nodata"
@@ -327,3 +349,51 @@ def test_evaluate_ip_skipped_ping() -> None:
     ev = nc.evaluate_ip(row)
     assert ev["grade"] == "nodata"
     assert any("ping" in w.lower() for w in ev["warn"])
+
+
+def test_ch_format_and_ok() -> None:
+    http_ok = [[1, 0.08, "OK", "200", "203.0.113.10"]]
+    http_fail = [[0, 3.0, "Connection timed out", None, None]]
+    tcp_ok = [{"address": "203.0.113.10", "time": 0.07}]
+    tcp_fail = [{"error": "Connection timed out"}]
+    assert nc._ch_format_http(http_ok).startswith("OK 200")
+    assert "FAIL" in nc._ch_format_http(http_fail)
+    assert nc._ch_format_tcp(tcp_ok).startswith("OPEN")
+    assert "FAIL" in nc._ch_format_tcp(tcp_fail)
+    assert nc._ch_ok("http", http_ok) and not nc._ch_ok("http", http_fail)
+    assert nc._ch_ok("tcp", tcp_ok) and not nc._ch_ok("tcp", tcp_fail)
+
+
+def test_ch_status_refused_and_timeout() -> None:
+    assert nc._ch_status("tcp", [{"error": "Connection refused"}]) == "refused"
+    assert nc._ch_status("tcp", [{"error": "Connection timed out"}]) == "timeout"
+    assert nc._ch_status("tcp", None) == "unknown"
+
+
+def test_evaluate_external_missing_node_and_refused() -> None:
+    ok_val = [[1, 0.1, "OK", "200", "203.0.113.10"]]
+    data = {n: ok_val for n in nc.CHECKHOST_NODES if n != "ru1.node.check-host.net"}
+    ext = {"http": data, "tcp": None, "tcp_port": None, "error": None}
+    bad, warn, good = nc.evaluate_external(ext)
+    assert not bad and not warn and good
+    refused = [{"error": "Connection refused"}]
+    tcp_data = {n: refused for n in nc.CHECKHOST_NODES}
+    ext = {"http": None, "tcp": tcp_data, "tcp_port": 22, "error": None}
+    bad, warn, good = nc.evaluate_external(ext)
+    assert not bad and not warn and good
+
+
+def test_evaluate_external_ru_blocked_and_all_ok() -> None:
+    ru = [n for n in nc.CHECKHOST_NODES if n.startswith("ru")]
+    other = [n for n in nc.CHECKHOST_NODES if not n.startswith("ru")]
+    ok_val = [[1, 0.1, "OK", "200", "203.0.113.10"]]
+    fail_val = [[0, 3.0, "Connection timed out", None, None]]
+    ru_fail = {n: fail_val for n in ru}
+    other_ok = {n: ok_val for n in other}
+    ext = {"http": {**ru_fail, **other_ok}, "tcp": None, "tcp_port": None, "error": None}
+    bad, _warn, good = nc.evaluate_external(ext)
+    assert bad and not good
+    all_ok = {n: ok_val for n in nc.CHECKHOST_NODES}
+    ext = {"http": all_ok, "tcp": None, "tcp_port": None, "error": None}
+    bad, warn, good = nc.evaluate_external(ext)
+    assert not bad and not warn and good

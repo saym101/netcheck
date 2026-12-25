@@ -63,6 +63,7 @@ This is the easiest way: **no values to substitute in the command** — the scri
 - **RKN registry**: checks IP/subnet via the public `cheburcheck.ru` API (one lookup per `/24` group);
 - **GEO/ASN**: country and ASN via `ipinfo.io` (one lookup per `/24`);
 - **ping pre-check**: each address is pinged first (default 3 attempts × 0.8 s). If no reply at all — the address is skipped and graded `NO DATA` (faster for large ranges). Disable with `--ping 0` (e.g., when the host blocks ICMP).
+- **ICMP spoof auto-detect**: the script pings the non-existent `192.0.2.1`; if a reply arrives, ICMP is intercepted and the ping pre-check is disabled with a `[!]` warning.
 - **ports** (default `22,25,80,443`):
   - `22` — **SSH**: checks that the server answers with an `SSH-...` banner (so you can connect). SSH on a non-standard port is also detected if you add it to the list (e.g. `--ports 22,25,80,443,22057`);
   - `25` — real SMTP dialogue: `220` banner, `EHLO`, `QUIT`;
@@ -70,8 +71,9 @@ This is the easiest way: **no values to substitute in the command** — the scri
   - `443` — TCP connect + TLS handshake;
   - `tcp-only` / `reset` mean the TCP connection was established but data did not pass (possible DPI/filtering).
 - **progress**: prints `[*] ...` lines showing what it is doing (RKN, GEO, and "Checked N/M" for ranges). Inside each address PTR, DNSBL and all ports are checked in parallel, so ranges are much faster.
-- **final verdict** per address: `GOOD` / `CAUTION` / `BAD` / `NO DATA` + reasons and advice (keep the address or pick another); for ranges it also prints totals.
-- **`--domain`** — additionally: MX, A records for MX hosts, SPF (and whether tested IPs are present as explicit `ip4:`), DMARC, DKIM by selector, PTR for MX addresses.
+- **final verdict** per address: `GOOD` / `CAUTION` / `BAD` / `NO DATA` + reasons and advice (keep the address or pick another); for ranges it also prints totals. Closed/non-responding ports do not worsen the grade (a fresh server with SSH only is fine); only DPI signs (data drop on 80/443), DNSBL, RKN, etc. matter.
+- **`--check-host`** — for a single address: ask external check-host.net nodes (RU `ru1–ru4`, `de1`, `nl2`) to test `HTTP :80` and the first non-80 port from the list. If RU nodes fail while foreign ones respond, the verdict adds "looks like blocking on the RU path". Takes ~10–25 s.
+- **`--domain`** — additionally: MX (including null MX), A records for MX hosts, SPF (and whether tested IPs are present as explicit `ip4:`), DMARC, DKIM by selector, PTR for MX addresses; **DNS comparison** (system resolver vs DoH) and **SNI/Host check** (HTTP with `Host`, TLS with and without SNI).
 
 ### `mail` — run ON the mail server itself
 
@@ -107,9 +109,9 @@ What do you want to check?
 ```
 
 Pick an item and enter your own values when prompted:
-- item 1: address/range/subnet, ports (Enter = `22,25,80,443`; add a custom SSH port to the list, e.g. `22,25,80,443,22057`) and ping attempts (Enter = `3`, `0` disables). No domain is asked here — domain DNS is checked by item 3;
+- item 1: address/range/subnet, ports (Enter = `22,25,80,443`; fresh server/SSH only — enter `22` or `22,22057`; `0` skips port checks), ping attempts (Enter = `3`, `0` disables) and, for a single address, whether to check from external check-host.net nodes (`y` — yes, Enter — no). No domain is asked here — domain DNS is checked by item 3;
 - item 2: domain for MX/SPF/DKIM/PTR (Enter to skip) and server IP (Enter = auto-detect);
-- item 3: domain and DKIM selector (Enter = `mail`).
+- item 3: domain and DKIM selector (Enter = `mail`); DNS comparison (local resolver vs DoH) and SNI/Host check are also run.
 
 After the check the script returns to the menu.
 
@@ -141,6 +143,9 @@ python netcheck.py scan 000.000.000.000 --ports 22,25,80,443,22057
 # last-octet range and a list
 python netcheck.py scan 000.000.000.10-20,000.000.000.25
 
+# external check via check-host.net nodes (RU + de/nl), single address
+python netcheck.py scan 000.000.000.000 --check-host --ports 80,22
+
 # run on the mail server
 python netcheck.py mail --domain example.com
 ```
@@ -162,6 +167,7 @@ python3 netcheck.py scan 000.000.000.000 --ports 22,25,80,443,22057
 - `--workers N` — parallelism for ranges (default: 64);
 - `--timeout SEC` — network timeout (default: 3 s for `scan`, 5 s for `mail`);
 - `--ping N` / `--ping-timeout SEC` — ping pre-check: attempts (default: 3; `0` disables) and per-attempt timeout (0.8 s);
+- `--check-host` — external check via check-host.net (RU ru1–ru4 + de1/nl2); single address only;
 - `--dkim-selector mail` — DKIM selector (default: `mail`).
 
 Sample output (addresses, domains and ASN are placeholders):
@@ -201,7 +207,8 @@ GOOD: local SMTP :25 is listening; outbound SMTP: 5/5 OK; hostname matches PTR; 
 - The final grade (`GOOD / CAUTION / BAD / NO DATA`) is a heuristic over these signals. UCEPROTECT L3 does not lower the grade: most budget hosters are on it and it is usually ignored. Missing PTR is treated as a warning (matters for mail); `NO DATA` means the address did not answer on any probed port (usually free/not configured yet).
 - Port checks from a local machine depend on your ISP (e.g., outbound 25 may be blocked); only `scan` hosts that you own or are allowed to test.
 - Spamhaus often refuses DNS queries from public resolvers (code `127.255.255.254`) — that is not a listing but "no answer"; shown as `query refused (inconclusive)`.
-- The ping pre-check uses the system `ping` (ICMP). If a host blocks ICMP it will be skipped as `NO DATA` — rerun with `--ping 0`. Conversely, if the network/ISP/DPI answers pings for any address (fake replies), ping skips nothing and gives no speedup; lower `--timeout` instead (e.g. `--timeout 1`).
+- `--check-host` depends on the external check-host.net service: takes ~10–25 s, single address only; a node that did not answer via API is shown as `n/a` and is not counted as a failure. The SNI/Host check uses the A record from DoH.
+- The ping pre-check uses the system `ping` (ICMP). If a host blocks ICMP it will be skipped as `NO DATA` — rerun with `--ping 0`. Conversely, if the network/ISP/DPI answers pings for any address (fake replies), the script detects it via `192.0.2.1` and disables the ping pre-check; lower `--timeout` instead (e.g. `--timeout 1`).
 - If UDP/53 to `1.1.1.1`/`8.8.8.8` is blocked, DNSBL falls back to DoH (`dns.google`) automatically, but slower. Spamhaus replies "query refused" via public resolvers — that is not a listing.
 - `mail` tests inbound port 25 only locally (`127.0.0.1`); to test inbound access from outside, run `scan <your_ip>` from another machine.
 - `mail` requires an installed MTA listening on the server; the script installs and changes nothing.
