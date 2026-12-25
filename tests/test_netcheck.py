@@ -161,7 +161,7 @@ def test_interactive_scan_ru(
         return 0
 
     monkeypatch.setattr(nc, "cmd_scan", fake_scan)
-    answers = iter(["1", "203.0.113.10", "", "0"])
+    answers = iter(["1", "203.0.113.10", "", "", "0"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
     assert nc.interactive() == 0
     assert len(calls) == 1
@@ -169,6 +169,7 @@ def test_interactive_scan_ru(
     assert getattr(ns, "targets") == ["203.0.113.10"]
     assert getattr(ns, "domain") is None
     assert getattr(ns, "ports") == "22,25,80,443"
+    assert getattr(ns, "ping") == 3
     assert "Проверить IP" in capsys.readouterr().out
 
 
@@ -309,3 +310,20 @@ def test_dnsbl_from_answers() -> None:
     listed, refused = nc._dnsbl_from_answers(zones, answers)
     assert listed == ["dnsbl-3.uceprotect.net"]
     assert refused == ["zen.spamhaus.org"]
+
+
+def test_ping_has_reply() -> None:
+    assert nc._ping_has_reply("Reply from 1.2.3.4: bytes=32 time=5ms TTL=57")
+    assert nc._ping_has_reply("64 bytes from 1.2.3.4: icmp_seq=1 ttl=64 time=0.1 ms")
+    assert not nc._ping_has_reply("Request timed out.")
+
+
+def test_ping_localhost() -> None:
+    assert nc.ping_host("127.0.0.1", attempts=1, timeout=1.0) is True
+
+
+def test_evaluate_ip_skipped_ping() -> None:
+    row = _row(skipped_ping=True, ping_attempts=3, ports={}, ptr=None, fwd_ok=None, bl_bad=[])
+    ev = nc.evaluate_ip(row)
+    assert ev["grade"] == "nodata"
+    assert any("ping" in w.lower() for w in ev["warn"])

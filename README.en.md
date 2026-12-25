@@ -62,6 +62,7 @@ This is the easiest way: **no values to substitute in the command** — the scri
 - **DNSBL**: Spamhaus, SpamCop, Barracuda, SORBS, SPFBL, DroneBL, UCEPROTECT, etc.; UCEPROTECT L3 is shown separately (it lists an entire hosting ASN and is usually ignored);
 - **RKN registry**: checks IP/subnet via the public `cheburcheck.ru` API (one lookup per `/24` group);
 - **GEO/ASN**: country and ASN via `ipinfo.io` (one lookup per `/24`);
+- **ping pre-check**: each address is pinged first (default 3 attempts × 0.8 s). If no reply at all — the address is skipped and graded `NO DATA` (faster for large ranges). Disable with `--ping 0` (e.g., when the host blocks ICMP).
 - **ports** (default `22,25,80,443`):
   - `22` — **SSH**: checks that the server answers with an `SSH-...` banner (so you can connect). SSH on a non-standard port is also detected if you add it to the list (e.g. `--ports 22,25,80,443,22057`);
   - `25` — real SMTP dialogue: `220` banner, `EHLO`, `QUIT`;
@@ -106,7 +107,7 @@ What do you want to check?
 ```
 
 Pick an item and enter your own values when prompted:
-- item 1: address/range/subnet and ports (Enter = `22,25,80,443`; add a custom SSH port to the list, e.g. `22,25,80,443,22057`). No domain is asked here — domain DNS is checked by item 3;
+- item 1: address/range/subnet, ports (Enter = `22,25,80,443`; add a custom SSH port to the list, e.g. `22,25,80,443,22057`) and ping attempts (Enter = `3`, `0` disables). No domain is asked here — domain DNS is checked by item 3;
 - item 2: domain for MX/SPF/DKIM/PTR (Enter to skip) and server IP (Enter = auto-detect);
 - item 3: domain and DKIM selector (Enter = `mail`).
 
@@ -160,6 +161,7 @@ python3 netcheck.py scan 000.000.000.000 --ports 22,25,80,443,22057
 - `--no-dnsbl`, `--no-rkn`, `--no-geo` — skip individual checks;
 - `--workers N` — parallelism for ranges (default: 64);
 - `--timeout SEC` — network timeout (default: 3 s for `scan`, 5 s for `mail`);
+- `--ping N` / `--ping-timeout SEC` — ping pre-check: attempts (default: 3; `0` disables) and per-attempt timeout (0.8 s);
 - `--dkim-selector mail` — DKIM selector (default: `mail`).
 
 Sample output (addresses, domains and ASN are placeholders):
@@ -199,6 +201,7 @@ GOOD: local SMTP :25 is listening; outbound SMTP: 5/5 OK; hostname matches PTR; 
 - The final grade (`GOOD / CAUTION / BAD / NO DATA`) is a heuristic over these signals. UCEPROTECT L3 does not lower the grade: most budget hosters are on it and it is usually ignored. Missing PTR is treated as a warning (matters for mail); `NO DATA` means the address did not answer on any probed port (usually free/not configured yet).
 - Port checks from a local machine depend on your ISP (e.g., outbound 25 may be blocked); only `scan` hosts that you own or are allowed to test.
 - Spamhaus often refuses DNS queries from public resolvers (code `127.255.255.254`) — that is not a listing but "no answer"; shown as `query refused (inconclusive)`.
+- The ping pre-check uses the system `ping` (ICMP). If a host blocks ICMP it will be skipped as `NO DATA` — rerun with `--ping 0`. Conversely, if the network/ISP/DPI answers pings for any address (fake replies), ping skips nothing and gives no speedup; lower `--timeout` instead (e.g. `--timeout 1`).
 - If UDP/53 to `1.1.1.1`/`8.8.8.8` is blocked, DNSBL falls back to DoH (`dns.google`) automatically, but slower. Spamhaus replies "query refused" via public resolvers — that is not a listing.
 - `mail` tests inbound port 25 only locally (`127.0.0.1`); to test inbound access from outside, run `scan <your_ip>` from another machine.
 - `mail` requires an installed MTA listening on the server; the script installs and changes nothing.

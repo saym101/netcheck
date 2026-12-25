@@ -20,12 +20,14 @@ import concurrent.futures
 import ctypes
 import ipaddress
 import json
+import math
 import os
 import re
 import select
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -35,7 +37,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 UA = f"netcheck/{VERSION}"
 
 DEFAULT_DKIM_SELECTOR = "mail"
@@ -123,6 +125,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "arg_timeout_scan": "таймаут сети, сек (по умолчанию: 3)",
         "arg_timeout_mail": "таймаут сети, сек (по умолчанию: 5)",
         "arg_workers": "число параллельных проверок для диапазона (по умолчанию: 64)",
+        "arg_ping": "сколько ping-попыток перед проверкой; 0 — выключить ping-предпроверку (по умолчанию: 3)",
+        "arg_ping_timeout": "таймаут одной ping-попытки, сек (по умолчанию: 0.8)",
         "arg_ip": "публичный IP сервера (по умолчанию определяется автоматически)",
         "arg_no_outbound": "не проверять исходящий SMTP",
         "arg_ru": "вывод на русском (--ru)",
@@ -137,6 +141,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_ip_unknown": "ошибка: не удалось определить публичный IP, укажи --ip <IP>",
         "err_prefix": "Ошибка: ",
         "prog_scan_start": "Проверка адресов: {count}",
+        "prog_ping": "Ping-проверка (до {count} попыток)...",
         "prog_rkn": "Реестр РКН: проверяю {target}...",
         "prog_geo": "GEO/ASN: проверяю {ip}...",
         "prog_ip": "{ip}: проверяю PTR, DNSBL, порты {ports}...",
@@ -177,6 +182,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "why_unknown_services": "открытые порты без распознанных сервисов: {ports}",
         "why_no_service": "нет доступных сервисов (порты закрыты)",
         "why_port_not_checked": "порты не проверялись",
+        "why_ping_no_reply": (
+            "не ответил на ping ({count} попыток) — проверка пропущена "
+            "(если ICMP закрыт, используй --ping 0)"
+        ),
+        "ports_skipped_ping": "пропущен (нет ping)",
         "sum_total": "Итого: хороших {good}, с оговорками {warn}, плохих {bad}, без данных {nodata}",
         "sum_pick": (
             "Рекомендация: для работы брать адреса со статусом «ХОРОШО» или «С ОГОВОРКАМИ» "
@@ -247,7 +257,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_error": "ошибка",
         "menu_title": "netcheck — интерактивный режим",
         "menu_header": "Что проверяем?",
-        "menu_scan": "Проверить IP / диапазон / подсеть (SSH, порты, DNSBL, РКН)",
+        "menu_scan": "Проверить IP / диапазон / подсеть (ping, SSH, порты, DNSBL, РКН)",
         "menu_mail": "Проверить почтовый сервер (запускать на сервере)",
         "menu_domain": "Проверить DNS домена (MX, SPF, DMARC, DKIM, PTR)",
         "menu_lang_switch": "Switch language (English)",
@@ -262,6 +272,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "prompt_ports": (
             "Порты через запятую (Enter — 22,25,80,443; SSH на другом порту — добавь его в список): "
         ),
+        "prompt_ping": "Ping-попыток перед проверкой (Enter — 3, 0 — выключить): ",
         "prompt_ip": "IP сервера (Enter — определить автоматически): ",
         "prompt_selector": "Селектор DKIM (Enter — mail): ",
         "prompt_domain_invalid": "Домен выглядит некорректно (нужно что-то вроде example.com).",
@@ -285,6 +296,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "arg_timeout_scan": "network timeout, seconds (default: 3)",
         "arg_timeout_mail": "network timeout, seconds (default: 5)",
         "arg_workers": "parallel workers for a range (default: 64)",
+        "arg_ping": "ping attempts before checking; 0 disables the ping pre-check (default: 3)",
+        "arg_ping_timeout": "timeout of one ping attempt, seconds (default: 0.8)",
         "arg_ip": "server public IP (default: auto-detect)",
         "arg_no_outbound": "skip outbound SMTP tests",
         "arg_ru": "Russian output (--ru)",
@@ -299,6 +312,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_ip_unknown": "error: could not determine public IP, pass --ip <IP>",
         "err_prefix": "Error: ",
         "prog_scan_start": "Checking addresses: {count}",
+        "prog_ping": "Ping pre-check (up to {count} attempts)...",
         "prog_rkn": "RKN registry: checking {target}...",
         "prog_geo": "GEO/ASN: checking {ip}...",
         "prog_ip": "{ip}: checking PTR, DNSBL, ports {ports}...",
@@ -338,6 +352,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "why_unknown_services": "open ports without recognized services: {ports}",
         "why_no_service": "no responding services (ports closed)",
         "why_port_not_checked": "ports were not probed",
+        "why_ping_no_reply": (
+            "no reply to ping ({count} attempts) - checks skipped "
+            "(if ICMP is blocked, use --ping 0)"
+        ),
+        "ports_skipped_ping": "skipped (no ping)",
         "sum_total": "Total: good {good}, caution {warn}, bad {bad}, no data {nodata}",
         "sum_pick": (
             "Recommendation: pick addresses graded GOOD or CAUTION "
@@ -412,7 +431,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_error": "error",
         "menu_title": "netcheck — interactive mode",
         "menu_header": "What do you want to check?",
-        "menu_scan": "Check an IP / range / subnet (SSH, ports, DNSBL, RKN)",
+        "menu_scan": "Check an IP / range / subnet (ping, SSH, ports, DNSBL, RKN)",
         "menu_mail": "Check the mail server (run on the server)",
         "menu_domain": "Check domain DNS (MX, SPF, DMARC, DKIM, PTR)",
         "menu_lang_switch": "Сменить язык (Русский)",
@@ -427,6 +446,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "prompt_ports": (
             "Ports, comma-separated (Enter - 22,25,80,443; add a custom SSH port to the list): "
         ),
+        "prompt_ping": "Ping attempts before checking (Enter - 3, 0 - disable): ",
         "prompt_ip": "Server IP (Enter - auto-detect): ",
         "prompt_selector": "DKIM selector (Enter - mail): ",
         "prompt_domain_invalid": "Domain looks invalid (expected something like example.com).",
@@ -943,7 +963,52 @@ def probe_port(ip: str, port: int, timeout: float = 3.0, service: str | None = N
             pass
 
 
-# --------------------------------------------------------------------------- progress / verdicts
+# --------------------------------------------------------------------------- ping / progress / verdicts
+
+def _ping_has_reply(output: str) -> bool:
+    return "ttl=" in output.lower()
+
+
+def ping_host(ip: str, attempts: int = 3, timeout: float = 0.8) -> bool | None:
+    """ICMP ping via the system ping command.
+
+    Returns True if any reply arrived, False if none of the attempts got a
+    reply, None if ping is unavailable (then the caller should not skip).
+    """
+    if attempts <= 0:
+        return True
+    if sys.platform == "win32":
+        cmd = ["ping", "-n", "1", "-w", str(max(1, int(timeout * 1000))), ip]
+    else:
+        cmd = [
+            "ping",
+            "-4",
+            "-n",
+            "-c",
+            "1",
+            "-W",
+            str(max(1, int(math.ceil(timeout)))),
+            ip,
+        ]
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    for _ in range(attempts):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout + 2.0, **kwargs)
+        except FileNotFoundError:
+            return None
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError:
+            return None
+        if _ping_has_reply(proc.stdout.decode("ascii", "replace")):
+            return True
+        err = proc.stderr.decode("ascii", "replace").lower()
+        if "permission" in err or "not permitted" in err:
+            return None
+    return False
+
 
 class Reporter:
     """Thread-safe progress printer: '[ * ] ...' messages."""
@@ -993,6 +1058,10 @@ def service_label(port: int, value: str) -> str:
 
 def evaluate_ip(row: dict[str, Any]) -> dict[str, Any]:
     """Build a short verdict for one scan row: grade + facts + warnings + bad reasons."""
+    if row.get("skipped_ping"):
+        good_ping = [t("fact_rkn_clean")] if row.get("rkn_code") == "clean" else []
+        warn_ping = [t("why_ping_no_reply", count=str(row.get("ping_attempts", 0)))]
+        return {"grade": "nodata", "good": good_ping, "warn": warn_ping, "bad": [], "info": []}
     good: list[str] = []
     warn: list[str] = []
     bad: list[str] = []
@@ -1247,17 +1316,37 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     single = len(targets) == 1
     ports_text = ",".join(str(p) for p in ports) if ports else "-"
-    if single:
-        rep.say("prog_ip", ip=targets[0], ports=ports_text)
+    ping_attempts = max(0, int(args.ping)) if (ports and not args.no_ports) else 0
+    ping_timeout = max(0.1, float(args.ping_timeout))
+    if ping_attempts and not single:
+        rep.say("prog_ping", count=str(ping_attempts))
     progress_lock = threading.Lock()
     done_count = 0
     progress_step = max(1, len(targets) // 20)
 
     def work(ip: str) -> dict[str, Any]:
         nonlocal done_count
-        res = check_single(ip, ports, args.timeout, dnsbl=not args.no_dnsbl)
+        res: dict[str, Any] | None = None
+        if ping_attempts:
+            alive = ping_host(ip, attempts=ping_attempts, timeout=ping_timeout)
+            if alive is False:
+                res = {
+                    "ip": ip,
+                    "ptr": None,
+                    "fwd_ok": None,
+                    "bl_bad": [],
+                    "uce3": False,
+                    "refused": [],
+                    "ports": {},
+                    "skipped_ping": True,
+                    "ping_attempts": ping_attempts,
+                }
+        if res is None:
+            res = check_single(ip, ports, args.timeout, dnsbl=not args.no_dnsbl)
         res["rkn_code"] = rkn_map.get(ip, "unknown")
         res["geo"] = geo_map.get(_subnet_key(ip), "-")
+        if single and not res.get("skipped_ping"):
+            rep.say("prog_ip", ip=ip, ports=ports_text)
         if not single:
             with progress_lock:
                 done_count += 1
@@ -1273,20 +1362,26 @@ def cmd_scan(args: argparse.Namespace) -> int:
     table_rows: list[list[str]] = []
     notes: list[str] = []
     for r in rows:
-        ptr = r["ptr"] or "-"
-        if r["ptr"]:
-            ptr += " (ok)" if r["fwd_ok"] else " (fwd!)"
-        bad = r["bl_bad"]
-        bl = (
-            t("dnsbl_listed", zones=",".join(short_zone(z) for z in bad))
-            if bad
-            else t("dnsbl_clean")
-        )
-        if r["uce3"]:
-            bl += "+UCE3"
-        ports_text = " ".join(
-            f"{p}:{v.removeprefix('open:')}" for p, v in r["ports"].items()
-        ) or "-"
+        skipped = bool(r.get("skipped_ping"))
+        if skipped:
+            ptr = "-"
+            bl = t("skipped")
+            ports_cell = t("ports_skipped_ping")
+        else:
+            ptr = r["ptr"] or "-"
+            if r["ptr"]:
+                ptr += " (ok)" if r["fwd_ok"] else " (fwd!)"
+            bad = r["bl_bad"]
+            bl = (
+                t("dnsbl_listed", zones=",".join(short_zone(z) for z in bad))
+                if bad
+                else t("dnsbl_clean")
+            )
+            if r["uce3"]:
+                bl += "+UCE3"
+            ports_cell = " ".join(
+                f"{p}:{v.removeprefix('open:')}" for p, v in r["ports"].items()
+            ) or "-"
         table_rows.append(
             [
                 r["ip"],
@@ -1294,11 +1389,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 _trunc(bl, 34),
                 t("rkn_" + r["rkn_code"]),
                 r["geo"],
-                ports_text,
+                ports_cell,
             ]
         )
-        if bad:
-            notes.append(t("note_dnsbl_listed", ip=r["ip"], zones=", ".join(bad)))
+        if not skipped and r["bl_bad"]:
+            notes.append(
+                t("note_dnsbl_listed", ip=r["ip"], zones=", ".join(r["bl_bad"]))
+            )
 
     print_table(
         (t("hdr_ip"), t("hdr_ptr"), t("hdr_dnsbl"), t("hdr_rkn"), t("hdr_geo"), t("hdr_ports")),
@@ -1556,6 +1653,14 @@ def _interactive_scan() -> None:
     except ValueError as exc:
         print(f"{t('err_prefix')}{exc}")
         return
+    ping_text = _ask("prompt_ping")
+    if ping_text:
+        if not ping_text.isdigit():
+            print(t("prompt_invalid"))
+            return
+        ping_attempts = min(int(ping_text), 20)
+    else:
+        ping_attempts = 3
     ns = argparse.Namespace(
         targets=targets,
         ports=",".join(str(p) for p in ports),
@@ -1566,6 +1671,8 @@ def _interactive_scan() -> None:
         domain=None,
         dkim_selector=DEFAULT_DKIM_SELECTOR,
         timeout=3.0,
+        ping=ping_attempts,
+        ping_timeout=0.8,
         workers=64,
     )
     cmd_scan(ns)
@@ -1671,6 +1778,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--dkim-selector", default=DEFAULT_DKIM_SELECTOR, help=t("arg_dkim_selector")
     )
     sc.add_argument("--timeout", type=float, default=3.0, help=t("arg_timeout_scan"))
+    sc.add_argument("--ping", type=int, default=3, help=t("arg_ping"))
+    sc.add_argument("--ping-timeout", type=float, default=0.8, help=t("arg_ping_timeout"))
     sc.add_argument("--workers", type=int, default=64, help=t("arg_workers"))
     sc.set_defaults(func=cmd_scan)
 
