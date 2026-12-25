@@ -4,7 +4,7 @@
 
 Один скрипт на Python (только стандартная библиотека, без зависимостей) для быстрой проверки IP-адресов, диапазонов и почтового сервера. Работает в PowerShell на Windows, в bash на Linux и в любом месте, где есть Python 3.10+.
 
-> **Важно:** все IP-адреса, домены и ASN в примерах — **заглушки, вымышленные значения**: IP показаны как `000.000.000.000` (вместо них подставляйте свои реальные адреса), домены — `example.com`, ASN — `AS64512`. **Перед запуском заменяйте всё на свои данные.** Скрипт сам про ваши серверы ничего не знает — все данные передаются только аргументами командной строки.
+> **Важно:** все IP-адреса, домены и ASN в примерах — **заглушки, вымышленные значения**: IP показаны как `000.000.000.000`, домены — `example.com`, ASN — `AS64512`. Подставлять свои значения нужно только в режиме с аргументами командной строки; в интерактивном режиме скрипт сам спросит адрес и домен. Скрипт ничего не знает о ваших серверах заранее.
 
 ## 🚀 Быстрый старт: как скачать и запустить
 
@@ -17,7 +17,7 @@
 ```bash
 wget -O netcheck.py https://raw.githubusercontent.com/saym101/netcheck/main/netcheck.py
 chmod +x netcheck.py
-python3 netcheck.py scan 000.000.000.000 --domain example.com
+python3 netcheck.py            # откроется меню — выбери, что проверять
 ```
 
 или через curl:
@@ -25,21 +25,21 @@ python3 netcheck.py scan 000.000.000.000 --domain example.com
 ```bash
 curl -fsSL -o netcheck.py https://raw.githubusercontent.com/saym101/netcheck/main/netcheck.py
 chmod +x netcheck.py
-./netcheck.py scan 000.000.000.000 --domain example.com
+./netcheck.py                  # то же самое, через shebang
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
 Invoke-WebRequest -Uri https://raw.githubusercontent.com/saym101/netcheck/main/netcheck.py -OutFile netcheck.py
-python netcheck.py scan 000.000.000.000 --domain example.com
+python netcheck.py             # откроется меню — выбери, что проверять
 ```
 
 или через curl.exe:
 
 ```powershell
 curl.exe -fsSL -o netcheck.py https://raw.githubusercontent.com/saym101/netcheck/main/netcheck.py
-python netcheck.py scan 000.000.000.000 --domain example.com
+python netcheck.py             # откроется меню — выбери, что проверять
 ```
 
 ### Вариант 2. Скачать проект целиком (README, тесты, uv.lock)
@@ -47,12 +47,12 @@ python netcheck.py scan 000.000.000.000 --domain example.com
 ```bash
 git clone https://github.com/saym101/netcheck.git
 cd netcheck
-python3 netcheck.py scan 000.000.000.000 --domain example.com
+python3 netcheck.py            # в Windows: python netcheck.py
 ```
 
-Или архивом: <https://github.com/saym101/netcheck/archive/refs/heads/main.zip> (Windows: распаковать и запускать `python netcheck.py ...` из папки).
+Или архивом: <https://github.com/saym101/netcheck/archive/refs/heads/main.zip> (Windows: распаковать и запускать `python netcheck.py` из папки).
 
-Вместо `000.000.000.000` и `example.com` подставляйте свои реальный IP и домен.
+Это самый простой способ: **ничего подставлять в команду не нужно** — скрипт откроет меню и сам спросит, что проверять и какие адреса/домены использовать. Если нужен запуск одной командой с аргументами (для скриптов/автоматизации) — см. раздел «Запуск» ниже: там вместо `000.000.000.000` и `example.com` подставляй свои данные.
 
 ## Что проверяет
 
@@ -85,17 +85,37 @@ python3 netcheck.py scan 000.000.000.000 --domain example.com
 
 ## Запуск
 
-### Интерактивный режим (без аргументов)
+### 1. Интерактивно — без аргументов (ничего подставлять не нужно)
 
 ```powershell
-python netcheck.py        # меню: что проверять и куда вписать свои данные
-python netcheck.py --ru   # принудительно по-русски
-python netcheck.py --en   # принудительно по-английски
+python netcheck.py        # Windows (PowerShell); на Linux: python3 netcheck.py или ./netcheck.py
 ```
 
-Скрипт покажет меню: что проверяем (IP/диапазон/подсеть, почтовый сервер, DNS домена), затем спросит свои значения (адрес, домен, порты; Enter — значение по умолчанию). Пункт `L` в меню переключает язык на лету. Язык вывода по умолчанию берётся из локали системы; флаги `--ru` / `--en` работают и до, и после команды (`python netcheck.py scan 000.000.000.000 --en`).
+Скрипт покажет меню:
 
-### Windows (PowerShell)
+```text
+Что проверяем?
+  1 - Проверить IP / диапазон / подсеть
+  2 - Проверить почтовый сервер (запускать на сервере)
+  3 - Проверить DNS домена (MX, SPF, DMARC, DKIM, PTR)
+  L - Switch language (English)
+  0 - Выход
+```
+
+Выбери пункт и введи свои значения по подсказкам: адрес/диапазон/подсеть, домен для DNS-проверки (Enter — пропустить), порты (Enter — `25,80,443`). После проверки скрипт вернётся в меню.
+
+### 2. Язык вывода: `--ru` / `--en`
+
+```powershell
+python netcheck.py --ru   # меню и вывод по-русски
+python netcheck.py --en   # меню и вывод по-английски
+```
+
+По умолчанию язык берётся из локали системы. Флаги работают и до, и после команды (`python netcheck.py scan 000.000.000.000 --en`). В интерактивном меню язык переключается пунктом `L`.
+
+### 3. CLI с аргументами (для автоматизации; подставь свои значения)
+
+**Windows (PowerShell):**
 
 ```powershell
 cd netcheck   # папка, куда скачан/скопирован проект (может быть любая своя)
@@ -113,7 +133,7 @@ python netcheck.py scan 000.000.000.10-20,000.000.000.25
 python netcheck.py mail --domain example.com
 ```
 
-### Linux-сервер (bash)
+**Linux-сервер (bash):**
 
 ```bash
 python3 netcheck.py scan 000.000.000.000 --domain example.com
