@@ -68,7 +68,7 @@ This is the easiest way: **no values to substitute in the command** — the scri
   - `80` — TCP connect, sends `GET /` and checks whether an HTTP response comes back;
   - `443` — TCP connect + TLS handshake;
   - `tcp-only` / `reset` mean the TCP connection was established but data did not pass (possible DPI/filtering).
-- **progress**: prints `[*] ...` lines showing what it is doing right now (RKN, GEO, PTR, DNSBL, ports).
+- **progress**: prints `[*] ...` lines showing what it is doing (RKN, GEO, and "Checked N/M" for ranges). Inside each address PTR, DNSBL and all ports are checked in parallel, so ranges are much faster.
 - **final verdict** per address: `GOOD` / `CAUTION` / `BAD` / `NO DATA` + reasons and advice (keep the address or pick another); for ranges it also prints totals.
 - **`--domain`** — additionally: MX, A records for MX hosts, SPF (and whether tested IPs are present as explicit `ip4:`), DMARC, DKIM by selector, PTR for MX addresses.
 
@@ -84,7 +84,7 @@ This is the easiest way: **no values to substitute in the command** — the scri
 ## Requirements
 
 - Python 3.10+ (Windows/Linux);
-- HTTPS access to the internet (`dns.google`, `cheburcheck.ru`, `ipinfo.io`, `api.ipify.org`); DNSBL lookups go through the system resolver.
+- HTTPS access to the internet (`dns.google`, `cheburcheck.ru`, `ipinfo.io`, `api.ipify.org`); DNSBL queries go over UDP/53 to `1.1.1.1` / `8.8.8.8` (automatic DoH fallback if UDP is blocked).
 
 ## Usage
 
@@ -158,7 +158,7 @@ python3 netcheck.py scan 000.000.000.000 --ports 22,25,80,443,22057
 - `--ru` / `--en` — output language (Russian / English; default: system locale);
 - `--ports 22,25,80,443` / `--no-ports` — ports to probe or skip port probing;
 - `--no-dnsbl`, `--no-rkn`, `--no-geo` — skip individual checks;
-- `--workers N` — parallelism for ranges (default: 32);
+- `--workers N` — parallelism for ranges (default: 64);
 - `--timeout SEC` — network timeout (default: 3 s for `scan`, 5 s for `mail`);
 - `--dkim-selector mail` — DKIM selector (default: `mail`).
 
@@ -199,7 +199,7 @@ GOOD: local SMTP :25 is listening; outbound SMTP: 5/5 OK; hostname matches PTR; 
 - The final grade (`GOOD / CAUTION / BAD / NO DATA`) is a heuristic over these signals. UCEPROTECT L3 does not lower the grade: most budget hosters are on it and it is usually ignored. Missing PTR is treated as a warning (matters for mail); `NO DATA` means the address did not answer on any probed port (usually free/not configured yet).
 - Port checks from a local machine depend on your ISP (e.g., outbound 25 may be blocked); only `scan` hosts that you own or are allowed to test.
 - Spamhaus often refuses DNS queries from public resolvers (code `127.255.255.254`) — that is not a listing but "no answer"; shown as `query refused (inconclusive)`.
-- UDP/53 for DNSBL may be blocked — then some lists simply cannot be checked (they will look `clean`, with no listing recorded).
+- If UDP/53 to `1.1.1.1`/`8.8.8.8` is blocked, DNSBL falls back to DoH (`dns.google`) automatically, but slower. Spamhaus replies "query refused" via public resolvers — that is not a listing.
 - `mail` tests inbound port 25 only locally (`127.0.0.1`); to test inbound access from outside, run `scan <your_ip>` from another machine.
 - `mail` requires an installed MTA listening on the server; the script installs and changes nothing.
 

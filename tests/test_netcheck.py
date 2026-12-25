@@ -1,4 +1,5 @@
 import socket
+import struct
 import threading
 import time
 from collections.abc import Iterator
@@ -265,6 +266,10 @@ def test_evaluate_ip_bad_signals() -> None:
     assert nc.evaluate_ip(_row(bl_bad=["bl.spamcop.net"]))["grade"] == "bad"
     assert nc.evaluate_ip(_row(ports={80: "open:tcp-only"}))["grade"] == "bad"
     assert nc.evaluate_ip(_row(ports={443: "open:reset"}))["grade"] == "bad"
+    # empty banner on 22/25 is a warning, not a DPI verdict
+    ev = nc.evaluate_ip(_row(ports={22: "open:ssh", 25: "open:no-data", 80: "open:http=200"}))
+    assert ev["grade"] == "warn"
+    assert any("25" in w for w in ev["warn"])
 
 
 def test_evaluate_ip_info_warn_and_nodata() -> None:
@@ -276,3 +281,31 @@ def test_evaluate_ip_info_warn_and_nodata() -> None:
     assert ev["grade"] == "warn"
     ev = nc.evaluate_ip(_row(ports={80: "timeout", 443: "timeout"}, ptr=None, fwd_ok=None))
     assert ev["grade"] == "nodata"
+
+
+def test_dns_parse_a() -> None:
+    packet = (
+        struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+        + b"\x01a\x07example\x00"
+        + struct.pack(">HH", 1, 1)
+        + b"\xc0\x0c"
+        + struct.pack(">HHIH", 1, 1, 300, 4)
+        + bytes([127, 0, 0, 2])
+    )
+    assert nc._dns_parse_a(packet) == (0, ["127.0.0.2"])
+    # NXDOMAIN with no answers
+    nx = struct.pack(">HHHHHH", 0x1234, 0x8183, 1, 0, 0, 0) + b"\x00" + struct.pack(">HH", 1, 1)
+    assert nc._dns_parse_a(nx) == (3, [])
+    assert nc._dns_parse_a(b"short") is None
+
+
+def test_dnsbl_from_answers() -> None:
+    zones = ("zen.spamhaus.org", "dnsbl-3.uceprotect.net", "bl.spamcop.net")
+    answers = {
+        "zen.spamhaus.org": ["127.255.255.254"],
+        "dnsbl-3.uceprotect.net": ["127.0.0.2"],
+        "bl.spamcop.net": [],
+    }
+    listed, refused = nc._dnsbl_from_answers(zones, answers)
+    assert listed == ["dnsbl-3.uceprotect.net"]
+    assert refused == ["zen.spamhaus.org"]

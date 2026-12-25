@@ -22,8 +22,10 @@ import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -33,7 +35,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 UA = f"netcheck/{VERSION}"
 
 DEFAULT_DKIM_SELECTOR = "mail"
@@ -63,6 +65,7 @@ DNSBL_ZONES = (
     UCE_L3,
 )
 DNSBL_REFUSED = {"127.255.255.252", "127.255.255.253", "127.255.255.254", "127.255.255.255"}
+DNS_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 ZONE_SHORT = {
     "zen.spamhaus.org": "spamhaus",
     "bl.spamcop.net": "spamcop",
@@ -119,7 +122,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "arg_dkim_selector": "селектор DKIM (по умолчанию: mail)",
         "arg_timeout_scan": "таймаут сети, сек (по умолчанию: 3)",
         "arg_timeout_mail": "таймаут сети, сек (по умолчанию: 5)",
-        "arg_workers": "число параллельных проверок для диапазона (по умолчанию: 32)",
+        "arg_workers": "число параллельных проверок для диапазона (по умолчанию: 64)",
         "arg_ip": "публичный IP сервера (по умолчанию определяется автоматически)",
         "arg_no_outbound": "не проверять исходящий SMTP",
         "arg_ru": "вывод на русском (--ru)",
@@ -136,11 +139,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "prog_scan_start": "Проверка адресов: {count}",
         "prog_rkn": "Реестр РКН: проверяю {target}...",
         "prog_geo": "GEO/ASN: проверяю {ip}...",
-        "prog_ip": "{ip}: PTR, DNSBL, порты...",
-        "prog_ptr": "{ip}: проверяю PTR...",
-        "prog_dnsbl": "{ip}: проверяю DNSBL...",
-        "prog_ports": "{ip}: проверяю порты {ports}...",
-        "prog_port": "{ip}: порт {port}...",
+        "prog_ip": "{ip}: проверяю PTR, DNSBL, порты {ports}...",
+        "prog_progress": "Проверено {done}/{total} (последний: {ip})...",
         "prog_done": "Готово, формирую итог...",
         "prog_dom_mx": "Домен {domain}: проверяю MX...",
         "prog_dom_spf": "Домен {domain}: проверяю SPF...",
@@ -173,6 +173,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "why_ptr_missing": "PTR отсутствует (для почтового сервера нужен)",
         "why_ptr_mismatch": "PTR не совпадает с A-записью",
         "why_data_drop": "данные не проходят: {ports} (похоже на DPI/фильтрацию)",
+        "why_port_soft": "порт {port}: TCP открыт, но сервис не ответил как ожидалось ({detail})",
         "why_unknown_services": "открытые порты без распознанных сервисов: {ports}",
         "why_no_service": "нет доступных сервисов (порты закрыты)",
         "why_port_not_checked": "порты не проверялись",
@@ -283,7 +284,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "arg_dkim_selector": "DKIM selector (default: mail)",
         "arg_timeout_scan": "network timeout, seconds (default: 3)",
         "arg_timeout_mail": "network timeout, seconds (default: 5)",
-        "arg_workers": "parallel workers for a range (default: 32)",
+        "arg_workers": "parallel workers for a range (default: 64)",
         "arg_ip": "server public IP (default: auto-detect)",
         "arg_no_outbound": "skip outbound SMTP tests",
         "arg_ru": "Russian output (--ru)",
@@ -300,11 +301,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "prog_scan_start": "Checking addresses: {count}",
         "prog_rkn": "RKN registry: checking {target}...",
         "prog_geo": "GEO/ASN: checking {ip}...",
-        "prog_ip": "{ip}: PTR, DNSBL, ports...",
-        "prog_ptr": "{ip}: checking PTR...",
-        "prog_dnsbl": "{ip}: checking DNSBL...",
-        "prog_ports": "{ip}: probing ports {ports}...",
-        "prog_port": "{ip}: port {port}...",
+        "prog_ip": "{ip}: checking PTR, DNSBL, ports {ports}...",
+        "prog_progress": "Checked {done}/{total} (last: {ip})...",
         "prog_done": "Done, building summary...",
         "prog_dom_mx": "Domain {domain}: checking MX...",
         "prog_dom_spf": "Domain {domain}: checking SPF...",
@@ -336,6 +334,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "why_ptr_missing": "PTR missing (needed for a mail server)",
         "why_ptr_mismatch": "PTR does not match forward A",
         "why_data_drop": "data does not pass: {ports} (possible DPI/filtering)",
+        "why_port_soft": "port {port}: TCP open but the service did not answer as expected ({detail})",
         "why_unknown_services": "open ports without recognized services: {ports}",
         "why_no_service": "no responding services (ports closed)",
         "why_port_not_checked": "ports were not probed",
@@ -617,22 +616,135 @@ def classify_dnsbl_answer(answer: str) -> str:
     return "other"
 
 
-def dnsbl_lookup(ip: str, zones: tuple[str, ...] = DNSBL_ZONES) -> tuple[list[str], list[str]]:
-    """Query DNSBL zones via the system resolver. Returns (listed, refused)."""
-    rev = ".".join(reversed(ip.split(".")))
+def _dns_encode_name(name: str) -> bytes:
+    out = bytearray()
+    for label in name.rstrip(".").split("."):
+        raw = label.encode("ascii")
+        out.append(len(raw))
+        out.extend(raw)
+    out.append(0)
+    return bytes(out)
+
+
+def _dns_build_a_query(name: str, qid: int) -> bytes:
+    header = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    return header + _dns_encode_name(name) + struct.pack(">HH", 1, 1)
+
+
+def _dns_skip_name(data: bytes, pos: int) -> int:
+    while pos < len(data):
+        length = data[pos]
+        if length == 0:
+            return pos + 1
+        if length & 0xC0 == 0xC0:
+            return pos + 2
+        pos += length + 1
+    return pos
+
+
+def _dns_parse_a(data: bytes) -> tuple[int, list[str]] | None:
+    """Parse a DNS response; return (rcode, IPv4 answers) or None if malformed."""
+    if len(data) < 12:
+        return None
+    _qid, flags, qdcount, ancount, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    pos = 12
+    for _ in range(qdcount):
+        pos = _dns_skip_name(data, pos) + 4
+    ips: list[str] = []
+    for _ in range(ancount):
+        pos = _dns_skip_name(data, pos)
+        if pos + 10 > len(data):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack(">HHIH", data[pos : pos + 10])
+        pos += 10
+        rdata = data[pos : pos + rdlen]
+        pos += rdlen
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            ips.append(".".join(str(b) for b in rdata))
+    return flags & 0xF, ips
+
+
+def _udp_dns_batch(
+    rev: str, zones: tuple[str, ...], resolver: str, timeout: float
+) -> dict[str, list[str]]:
+    """Send A queries for rev.<zone> for all zones at once; return zone -> A answers."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    answers: dict[str, list[str]] = {}
+    try:
+        ids: dict[int, str] = {}
+        base = int.from_bytes(os.urandom(2), "big")
+        for i, zone in enumerate(zones):
+            qid = (base + i) & 0xFFFF
+            ids[qid] = zone
+            try:
+                sock.sendto(_dns_build_a_query(f"{rev}.{zone}", qid), (resolver, 53))
+            except OSError:
+                continue
+        deadline = time.monotonic() + timeout
+        while ids and time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            ready, _, _ = select.select([sock], [], [], max(0.0, min(remaining, 0.05)))
+            if not ready:
+                continue
+            try:
+                data, _addr = sock.recvfrom(1024)
+            except OSError:
+                continue
+            if len(data) < 12:
+                continue
+            qid = struct.unpack(">H", data[:2])[0]
+            zone_name = ids.get(qid)
+            if zone_name is None:
+                continue
+            del ids[qid]
+            parsed = _dns_parse_a(data)
+            if parsed is not None:
+                answers[zone_name] = parsed[1]
+    finally:
+        sock.close()
+    return answers
+
+
+def _dnsbl_from_answers(
+    zones: tuple[str, ...], answers: dict[str, list[str]]
+) -> tuple[list[str], list[str]]:
     listed: list[str] = []
     refused: list[str] = []
     for zone in zones:
-        try:
-            answer = socket.gethostbyname(f"{rev}.{zone}")
-        except OSError:
-            continue
-        kind = classify_dnsbl_answer(answer)
-        if kind == "listed":
-            listed.append(zone)
-        elif kind == "refused":
-            refused.append(zone)
+        for answer in answers.get(zone, []):
+            kind = classify_dnsbl_answer(answer)
+            if kind == "listed" and zone not in listed:
+                listed.append(zone)
+            elif kind == "refused" and zone not in refused:
+                refused.append(zone)
     return listed, refused
+
+
+def _dnsbl_doh_fallback(
+    rev: str, zones: tuple[str, ...], timeout: float
+) -> tuple[list[str], list[str]]:
+    def ask(zone: str) -> tuple[str, list[str]]:
+        return zone, doh_query(f"{rev}.{zone}", "A", timeout).records
+
+    answers: dict[str, list[str]] = {}
+    workers = min(8, len(zones))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for zone, records in pool.map(ask, zones):
+            answers[zone] = records
+    return _dnsbl_from_answers(zones, answers)
+
+
+def dnsbl_lookup(
+    ip: str, zones: tuple[str, ...] = DNSBL_ZONES, timeout: float = 2.0
+) -> tuple[list[str], list[str]]:
+    """Query DNSBL zones via fast concurrent UDP DNS (fallback: DoH). Returns (listed, refused)."""
+    rev = ".".join(reversed(ip.split(".")))
+    for resolver in DNS_RESOLVERS:
+        answers = _udp_dns_batch(rev, zones, resolver, timeout)
+        if answers:
+            return _dnsbl_from_answers(zones, answers)
+    return _dnsbl_doh_fallback(rev, zones, max(timeout, 3.0))
 
 
 def short_zone(zone: str) -> str:
@@ -856,13 +968,12 @@ def is_good_service(value: str) -> bool:
     return detail in ("ssh", "smtp", "tls", "data") or detail.startswith("http=")
 
 
-def is_data_drop(value: str) -> bool:
+def is_web_data_drop(port: int, value: str) -> bool:
+    """Client-first data vanished on a web port (80/443) - DPI/filtering suspect."""
     state, detail = port_state(value)
-    if state != "open":
+    if state != "open" or port not in (80, 443):
         return False
-    if detail.startswith("tcp-only") or detail.startswith("reset"):
-        return True
-    return detail in ("no-data", "no-smtp-banner", "recv-error", "send-error")
+    return detail.startswith("tcp-only") or detail.startswith("reset")
 
 
 def service_label(port: int, value: str) -> str:
@@ -916,13 +1027,18 @@ def evaluate_ip(row: dict[str, Any]) -> dict[str, Any]:
     soft_fail = False
     for port, value in ports.items():
         state, detail = port_state(value)
-        if is_data_drop(value):
-            drops.append(f"{port} ({detail})")
-        elif is_good_service(value):
+        if is_good_service(value):
             ok_ports.append(port)
             good.append(service_label(port, value))
         elif state == "open":
-            other_open.append(port)
+            if is_web_data_drop(port, value):
+                drops.append(f"{port} ({detail})")
+            elif detail == "":
+                other_open.append(port)
+            elif detail == "data":
+                other_open.append(port)
+            else:
+                warn.append(t("why_port_soft", port=str(port), detail=detail))
         elif state == "refused":
             refused += 1
         elif state == "timeout":
@@ -1036,42 +1152,46 @@ def print_domain_checks(
 
 # --------------------------------------------------------------------------- scan
 
-def check_single(
-    ip: str,
-    ports: list[int],
-    timeout: float,
-    dnsbl: bool = True,
-    reporter: Reporter | None = None,
-    detailed: bool = False,
-) -> dict[str, Any]:
-    if reporter and detailed:
-        reporter.say("prog_ptr", ip=ip)
-    ptr = ptr_lookup(ip, timeout)
-    fwd_ok: bool | None = None
-    if ptr:
-        fwd_ok = ip in a_lookup(ptr, timeout)
-    bl_bad: list[str] = []
-    uce3 = False
-    refused: list[str] = []
+def check_single(ip: str, ports: list[int], timeout: float, dnsbl: bool = True) -> dict[str, Any]:
+    """Run PTR, DNSBL and all port probes for one IP concurrently."""
+    out: dict[str, Any] = {}
+
+    def do_ptr() -> None:
+        ptr = ptr_lookup(ip, timeout)
+        fwd_ok: bool | None = None
+        if ptr:
+            fwd_ok = ip in a_lookup(ptr, timeout)
+        out["ptr"] = ptr
+        out["fwd_ok"] = fwd_ok
+
+    def do_dnsbl() -> None:
+        listed, refused = dnsbl_lookup(ip, timeout=min(timeout, 2.0))
+        out["listed"] = listed
+        out["refused"] = refused
+
+    def do_port(port: int) -> None:
+        out[f"port:{port}"] = probe_port(ip, port, timeout)
+
+    threads = [threading.Thread(target=do_ptr, daemon=True)]
     if dnsbl:
-        if reporter and detailed:
-            reporter.say("prog_dnsbl", ip=ip)
-        listed, refused = dnsbl_lookup(ip)
-        bl_bad = [z for z in listed if z != UCE_L3]
-        uce3 = UCE_L3 in listed
-    port_results: dict[int, str] = {}
+        threads.append(threading.Thread(target=do_dnsbl, daemon=True))
     for port in ports:
-        if reporter and detailed:
-            reporter.say("prog_port", ip=ip, port=port)
-        port_results[port] = probe_port(ip, port, timeout)
+        threads.append(threading.Thread(target=do_port, args=(port,), daemon=True))
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    listed = out.get("listed", [])
+    refused = out.get("refused", [])
     return {
         "ip": ip,
-        "ptr": ptr,
-        "fwd_ok": fwd_ok,
-        "bl_bad": bl_bad,
-        "uce3": uce3,
+        "ptr": out.get("ptr"),
+        "fwd_ok": out.get("fwd_ok"),
+        "bl_bad": [z for z in listed if z != UCE_L3],
+        "uce3": UCE_L3 in listed,
         "refused": refused,
-        "ports": port_results,
+        "ports": {p: out.get(f"port:{p}", "error") for p in ports},
     }
 
 
@@ -1127,20 +1247,24 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
     single = len(targets) == 1
     ports_text = ",".join(str(p) for p in ports) if ports else "-"
+    if single:
+        rep.say("prog_ip", ip=targets[0], ports=ports_text)
+    progress_lock = threading.Lock()
+    done_count = 0
+    progress_step = max(1, len(targets) // 20)
 
     def work(ip: str) -> dict[str, Any]:
-        if not single:
-            rep.say("prog_ip", ip=ip, ports=ports_text)
-        res = check_single(
-            ip,
-            ports,
-            args.timeout,
-            dnsbl=not args.no_dnsbl,
-            reporter=rep,
-            detailed=single,
-        )
+        nonlocal done_count
+        res = check_single(ip, ports, args.timeout, dnsbl=not args.no_dnsbl)
         res["rkn_code"] = rkn_map.get(ip, "unknown")
         res["geo"] = geo_map.get(_subnet_key(ip), "-")
+        if not single:
+            with progress_lock:
+                done_count += 1
+                if done_count % progress_step == 0 or done_count == len(targets):
+                    rep.say(
+                        "prog_progress", done=str(done_count), total=str(len(targets)), ip=ip
+                    )
         return res
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -1442,7 +1566,7 @@ def _interactive_scan() -> None:
         domain=None,
         dkim_selector=DEFAULT_DKIM_SELECTOR,
         timeout=3.0,
-        workers=32,
+        workers=64,
     )
     cmd_scan(ns)
     print()
@@ -1547,7 +1671,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dkim-selector", default=DEFAULT_DKIM_SELECTOR, help=t("arg_dkim_selector")
     )
     sc.add_argument("--timeout", type=float, default=3.0, help=t("arg_timeout_scan"))
-    sc.add_argument("--workers", type=int, default=32, help=t("arg_workers"))
+    sc.add_argument("--workers", type=int, default=64, help=t("arg_workers"))
     sc.set_defaults(func=cmd_scan)
 
     ml = sub.add_parser("mail", help=t("cmd_mail_help"), description=t("cmd_mail_help"))
