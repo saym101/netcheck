@@ -62,11 +62,14 @@ This is the easiest way: **no values to substitute in the command** — the scri
 - **DNSBL**: Spamhaus, SpamCop, Barracuda, SORBS, SPFBL, DroneBL, UCEPROTECT, etc.; UCEPROTECT L3 is shown separately (it lists an entire hosting ASN and is usually ignored);
 - **RKN registry**: checks IP/subnet via the public `cheburcheck.ru` API (one lookup per `/24` group);
 - **GEO/ASN**: country and ASN via `ipinfo.io` (one lookup per `/24`);
-- **ports** (default `25,80,443`):
+- **ports** (default `22,25,80,443`):
+  - `22` — **SSH**: checks that the server answers with an `SSH-...` banner (so you can connect). SSH on a non-standard port is also detected if you add it to the list (e.g. `--ports 22,25,80,443,22057`);
   - `25` — real SMTP dialogue: `220` banner, `EHLO`, `QUIT`;
   - `80` — TCP connect, sends `GET /` and checks whether an HTTP response comes back;
   - `443` — TCP connect + TLS handshake;
   - `tcp-only` / `reset` mean the TCP connection was established but data did not pass (possible DPI/filtering).
+- **progress**: prints `[*] ...` lines showing what it is doing right now (RKN, GEO, PTR, DNSBL, ports).
+- **final verdict** per address: `GOOD` / `CAUTION` / `BAD` / `NO DATA` + reasons and advice (keep the address or pick another); for ranges it also prints totals.
 - **`--domain`** — additionally: MX, A records for MX hosts, SPF (and whether tested IPs are present as explicit `ip4:`), DMARC, DKIM by selector, PTR for MX addresses.
 
 ### `mail` — run ON the mail server itself
@@ -95,14 +98,19 @@ The script shows a menu:
 
 ```text
 What do you want to check?
-  1 - Check an IP / range / subnet
+  1 - Check an IP / range / subnet (SSH, ports, DNSBL, RKN)
   2 - Check the mail server (run on the server)
   3 - Check domain DNS (MX, SPF, DMARC, DKIM, PTR)
   L - Сменить язык (Русский)
   0 - Exit
 ```
 
-Pick an item and enter your own values when prompted: address/range/subnet, domain for DNS checks (Enter to skip), ports (Enter = `25,80,443`). After the check the script returns to the menu.
+Pick an item and enter your own values when prompted:
+- item 1: address/range/subnet and ports (Enter = `22,25,80,443`; add a custom SSH port to the list, e.g. `22,25,80,443,22057`). No domain is asked here — domain DNS is checked by item 3;
+- item 2: domain for MX/SPF/DKIM/PTR (Enter to skip) and server IP (Enter = auto-detect);
+- item 3: domain and DKIM selector (Enter = `mail`).
+
+After the check the script returns to the menu.
 
 ### 2. Output language: `--ru` / `--en`
 
@@ -124,7 +132,10 @@ cd netcheck   # folder where you downloaded/copied the project (any folder works
 python netcheck.py scan 000.000.000.000 --domain example.com
 
 # a /24 subnet
-python netcheck.py scan 000.000.000.0/24 --ports 25,80,443
+python netcheck.py scan 000.000.000.0/24 --ports 22,25,80,443
+
+# SSH on a custom port (e.g. 22057)
+python netcheck.py scan 000.000.000.000 --ports 22,25,80,443,22057
 
 # last-octet range and a list
 python netcheck.py scan 000.000.000.10-20,000.000.000.25
@@ -139,23 +150,33 @@ python netcheck.py mail --domain example.com
 python3 netcheck.py scan 000.000.000.000 --domain example.com
 python3 netcheck.py mail --domain example.com
 python3 netcheck.py scan 000.000.000.0/24 --no-ports --no-dnsbl
+python3 netcheck.py scan 000.000.000.000 --ports 22,25,80,443,22057
 ```
 
 ### Options
 
 - `--ru` / `--en` — output language (Russian / English; default: system locale);
-- `--ports 25,80,443` / `--no-ports` — ports to probe or skip port probing;
+- `--ports 22,25,80,443` / `--no-ports` — ports to probe or skip port probing;
 - `--no-dnsbl`, `--no-rkn`, `--no-geo` — skip individual checks;
 - `--workers N` — parallelism for ranges (default: 32);
 - `--timeout SEC` — network timeout (default: 3 s for `scan`, 5 s for `mail`);
 - `--dkim-selector mail` — DKIM selector (default: `mail`).
 
-Sample output (addresses and domains are placeholders):
+Sample output (addresses, domains and ASN are placeholders):
 
 ```text
+[*] RKN registry: checking 000.000.000.000...
+[*] GEO/ASN: checking 000.000.000.000...
+[*] 000.000.000.000: checking PTR...
+[*] 000.000.000.000: checking DNSBL...
+[*] 000.000.000.000: port 22...
+...
 IP               PTR                    DNSBL       RKN    GEO          PORTS
----------------  ---------------------  ----------  -----  -----------  ----------------------------------
-000.000.000.000  mail.example.com (ok)  clean+UCE3  clean  NL AS64512   25:refused 80:http=200 443:refused
+---------------  ---------------------  ----------  -----  -----------  ----------------------------------------------
+000.000.000.000  mail.example.com (ok)  clean+UCE3  clean  NL AS64512   22:ssh 25:refused 80:http=200 443:refused
+
+== Summary ==
+000.000.000.000 - GOOD: PTR mail.example.com matches forward A; UCEPROTECT L3: whole-ASN list (usually ignored); RKN registry clean; DNSBL clean; SSH (22); HTTP 200 (80). OK to keep/use
 ```
 
 ```text
@@ -167,11 +188,15 @@ DNSBL          : clean; UCE-L3 (whole-ASN, usually ignored)
 Inbound :25    : LISTENING locally - 220 mail.example.com ESMTP
 Outbound SMTP  :
   gmail-smtp-in.l.google.com:25       OK - 220 mx.google.com ESMTP ... (120 ms)
+
+== Summary ==
+GOOD: local SMTP :25 is listening; outbound SMTP: 5/5 OK; hostname matches PTR; ... server is ready to receive and send mail
 ```
 
 ## Limitations
 
-- No guarantees: these are signals (registry, DNSBL, PTR, port reachability), not a 100% verdict.
+- No guarantees: these are signals (registry, DNSBL, PTR, port/SSH reachability), not a 100% verdict.
+- The final grade (`GOOD / CAUTION / BAD / NO DATA`) is a heuristic over these signals. UCEPROTECT L3 does not lower the grade: most budget hosters are on it and it is usually ignored. Missing PTR is treated as a warning (matters for mail); `NO DATA` means the address did not answer on any probed port (usually free/not configured yet).
 - Port checks from a local machine depend on your ISP (e.g., outbound 25 may be blocked); only `scan` hosts that you own or are allowed to test.
 - Spamhaus often refuses DNS queries from public resolvers (code `127.255.255.254`) — that is not a listing but "no answer"; shown as `query refused (inconclusive)`.
 - UDP/53 for DNSBL may be blocked — then some lists simply cannot be checked (they will look `clean`, with no listing recorded).

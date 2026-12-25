@@ -25,6 +25,7 @@ import re
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -36,7 +37,7 @@ VERSION = "0.2.0"
 UA = f"netcheck/{VERSION}"
 
 DEFAULT_DKIM_SELECTOR = "mail"
-DEFAULT_PORTS = "25,80,443"
+DEFAULT_PORTS = "22,25,80,443"
 
 DOH_ENDPOINTS = ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query")
 CHEBUR_URL = "https://cheburcheck.ru/api/v1/check"
@@ -132,6 +133,63 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_workers": "ошибка: --workers должно быть >= 1",
         "err_ip_unknown": "ошибка: не удалось определить публичный IP, укажи --ip <IP>",
         "err_prefix": "Ошибка: ",
+        "prog_scan_start": "Проверка адресов: {count}",
+        "prog_rkn": "Реестр РКН: проверяю {target}...",
+        "prog_geo": "GEO/ASN: проверяю {ip}...",
+        "prog_ip": "{ip}: PTR, DNSBL, порты...",
+        "prog_ptr": "{ip}: проверяю PTR...",
+        "prog_dnsbl": "{ip}: проверяю DNSBL...",
+        "prog_ports": "{ip}: проверяю порты {ports}...",
+        "prog_port": "{ip}: порт {port}...",
+        "prog_done": "Готово, формирую итог...",
+        "prog_dom_mx": "Домен {domain}: проверяю MX...",
+        "prog_dom_spf": "Домен {domain}: проверяю SPF...",
+        "prog_dom_dmarc": "Домен {domain}: проверяю DMARC...",
+        "prog_dom_dkim": "Домен {domain}: проверяю DKIM ({selector})...",
+        "prog_dom_ptr": "Домен {domain}: проверяю PTR для MX...",
+        "prog_pubip": "Определяю публичный IP...",
+        "prog_mail_ptr": "Проверяю PTR и hostname...",
+        "prog_mail_local25": "Проверяю локальный порт 25...",
+        "prog_mail_outbound": "Проверяю исходящий SMTP ({host}:{port})...",
+        "summary_header": "== Итог ==",
+        "grade_good": "ХОРОШО",
+        "grade_warn": "С ОГОВОРКАМИ",
+        "grade_bad": "ПЛОХО",
+        "grade_nodata": "НЕТ ДАННЫХ",
+        "advice_good": "можно оставлять/использовать",
+        "advice_warn": "оставить можно, но учти замечания",
+        "advice_bad": "лучше взять другой адрес",
+        "advice_nodata": (
+            "адрес не ответил — похоже, свободен или сервисы не запущены; "
+            "проверь после настройки"
+        ),
+        "fact_rkn_clean": "реестр РКН чист",
+        "fact_dnsbl_clean": "DNSBL чист",
+        "fact_ptr_ok": "PTR {ptr} совпадает с A",
+        "why_rkn_blocked": "реестр РКН: заблокирован",
+        "why_rkn_unknown": "реестр РКН: проверить не удалось",
+        "why_dnsbl_listed": "DNSBL: {zones}",
+        "why_uce3": "UCEPROTECT L3: листинг всей ASN (обычно не влияет)",
+        "why_ptr_missing": "PTR отсутствует (для почтового сервера нужен)",
+        "why_ptr_mismatch": "PTR не совпадает с A-записью",
+        "why_data_drop": "данные не проходят: {ports} (похоже на DPI/фильтрацию)",
+        "why_unknown_services": "открытые порты без распознанных сервисов: {ports}",
+        "why_no_service": "нет доступных сервисов (порты закрыты)",
+        "why_port_not_checked": "порты не проверялись",
+        "sum_total": "Итого: хороших {good}, с оговорками {warn}, плохих {bad}, без данных {nodata}",
+        "sum_pick": (
+            "Рекомендация: для работы брать адреса со статусом «ХОРОШО» или «С ОГОВОРКАМИ» "
+            "(без плохих признаков)."
+        ),
+        "mail_fact_local25": "локальный SMTP :25 слушает",
+        "mail_why_local25": "локальный SMTP :25 не слушает",
+        "mail_fact_hostname_ok": "hostname совпадает с PTR",
+        "mail_why_hostname": "hostname не совпадает с PTR",
+        "mail_fact_outbound_ok": "исходящий SMTP: {ok}/{total} OK",
+        "mail_why_outbound_fail": "исходящий SMTP: {ok}/{total} OK (не прошли: {fails})",
+        "mail_advice_good": "сервер готов принимать и отправлять почту",
+        "mail_advice_warn": "почта должна работать, но проверь замечания",
+        "mail_advice_bad": "есть проблемы — почта может не работать",
         "hdr_ip": "IP",
         "hdr_ptr": "PTR",
         "hdr_dnsbl": "DNSBL",
@@ -188,7 +246,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_error": "ошибка",
         "menu_title": "netcheck — интерактивный режим",
         "menu_header": "Что проверяем?",
-        "menu_scan": "Проверить IP / диапазон / подсеть",
+        "menu_scan": "Проверить IP / диапазон / подсеть (SSH, порты, DNSBL, РКН)",
         "menu_mail": "Проверить почтовый сервер (запускать на сервере)",
         "menu_domain": "Проверить DNS домена (MX, SPF, DMARC, DKIM, PTR)",
         "menu_lang_switch": "Switch language (English)",
@@ -198,9 +256,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "prompt_targets": (
             "IP, диапазон или подсеть (например, 000.000.000.000 или 000.000.000.0/24), Enter — назад: "
         ),
-        "prompt_domain": "Домен для MX/SPF/DMARC/DKIM (Enter — пропустить): ",
+        "prompt_domain_mail": "Домен для MX/SPF/DKIM/PTR (Enter — пропустить): ",
         "prompt_domain_req": "Домен (например, example.com): ",
-        "prompt_ports": "Порты через запятую (Enter — 25,80,443): ",
+        "prompt_ports": (
+            "Порты через запятую (Enter — 22,25,80,443; SSH на другом порту — добавь его в список): "
+        ),
         "prompt_ip": "IP сервера (Enter — определить автоматически): ",
         "prompt_selector": "Селектор DKIM (Enter — mail): ",
         "prompt_domain_invalid": "Домен выглядит некорректно (нужно что-то вроде example.com).",
@@ -237,6 +297,62 @@ STRINGS: dict[str, dict[str, str]] = {
         "err_workers": "error: --workers must be >= 1",
         "err_ip_unknown": "error: could not determine public IP, pass --ip <IP>",
         "err_prefix": "Error: ",
+        "prog_scan_start": "Checking addresses: {count}",
+        "prog_rkn": "RKN registry: checking {target}...",
+        "prog_geo": "GEO/ASN: checking {ip}...",
+        "prog_ip": "{ip}: PTR, DNSBL, ports...",
+        "prog_ptr": "{ip}: checking PTR...",
+        "prog_dnsbl": "{ip}: checking DNSBL...",
+        "prog_ports": "{ip}: probing ports {ports}...",
+        "prog_port": "{ip}: port {port}...",
+        "prog_done": "Done, building summary...",
+        "prog_dom_mx": "Domain {domain}: checking MX...",
+        "prog_dom_spf": "Domain {domain}: checking SPF...",
+        "prog_dom_dmarc": "Domain {domain}: checking DMARC...",
+        "prog_dom_dkim": "Domain {domain}: checking DKIM ({selector})...",
+        "prog_dom_ptr": "Domain {domain}: checking PTR for MX...",
+        "prog_pubip": "Detecting public IP...",
+        "prog_mail_ptr": "Checking PTR and hostname...",
+        "prog_mail_local25": "Checking local port 25...",
+        "prog_mail_outbound": "Checking outbound SMTP ({host}:{port})...",
+        "summary_header": "== Summary ==",
+        "grade_good": "GOOD",
+        "grade_warn": "CAUTION",
+        "grade_bad": "BAD",
+        "grade_nodata": "NO DATA",
+        "advice_good": "OK to keep/use",
+        "advice_warn": "usable, but review the warnings",
+        "advice_bad": "better pick another address",
+        "advice_nodata": (
+            "no response - likely free or services not running; re-check after setup"
+        ),
+        "fact_rkn_clean": "RKN registry clean",
+        "fact_dnsbl_clean": "DNSBL clean",
+        "fact_ptr_ok": "PTR {ptr} matches forward A",
+        "why_rkn_blocked": "RKN registry: blocked",
+        "why_rkn_unknown": "RKN registry: check failed",
+        "why_dnsbl_listed": "DNSBL listed: {zones}",
+        "why_uce3": "UCEPROTECT L3: whole-ASN list (usually ignored)",
+        "why_ptr_missing": "PTR missing (needed for a mail server)",
+        "why_ptr_mismatch": "PTR does not match forward A",
+        "why_data_drop": "data does not pass: {ports} (possible DPI/filtering)",
+        "why_unknown_services": "open ports without recognized services: {ports}",
+        "why_no_service": "no responding services (ports closed)",
+        "why_port_not_checked": "ports were not probed",
+        "sum_total": "Total: good {good}, caution {warn}, bad {bad}, no data {nodata}",
+        "sum_pick": (
+            "Recommendation: pick addresses graded GOOD or CAUTION "
+            "(no blocking signals)."
+        ),
+        "mail_fact_local25": "local SMTP :25 is listening",
+        "mail_why_local25": "local SMTP :25 is not listening",
+        "mail_fact_hostname_ok": "hostname matches PTR",
+        "mail_why_hostname": "hostname does not match PTR",
+        "mail_fact_outbound_ok": "outbound SMTP: {ok}/{total} OK",
+        "mail_why_outbound_fail": "outbound SMTP: {ok}/{total} OK (failed: {fails})",
+        "mail_advice_good": "server is ready to receive and send mail",
+        "mail_advice_warn": "mail should work, but review the warnings",
+        "mail_advice_bad": "problems found - mail may not work",
         "hdr_ip": "IP",
         "hdr_ptr": "PTR",
         "hdr_dnsbl": "DNSBL",
@@ -297,7 +413,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "st_error": "error",
         "menu_title": "netcheck — interactive mode",
         "menu_header": "What do you want to check?",
-        "menu_scan": "Check an IP / range / subnet",
+        "menu_scan": "Check an IP / range / subnet (SSH, ports, DNSBL, RKN)",
         "menu_mail": "Check the mail server (run on the server)",
         "menu_domain": "Check domain DNS (MX, SPF, DMARC, DKIM, PTR)",
         "menu_lang_switch": "Сменить язык (Русский)",
@@ -307,9 +423,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "prompt_targets": (
             "IP, range or subnet (e.g. 000.000.000.000 or 000.000.000.0/24), Enter - back: "
         ),
-        "prompt_domain": "Domain for MX/SPF/DMARC/DKIM (Enter - skip): ",
+        "prompt_domain_mail": "Domain for MX/SPF/DKIM/PTR (Enter - skip): ",
         "prompt_domain_req": "Domain (e.g. example.com): ",
-        "prompt_ports": "Ports, comma-separated (Enter - 25,80,443): ",
+        "prompt_ports": (
+            "Ports, comma-separated (Enter - 22,25,80,443; add a custom SSH port to the list): "
+        ),
         "prompt_ip": "Server IP (Enter - auto-detect): ",
         "prompt_selector": "DKIM selector (Enter - mail): ",
         "prompt_domain_invalid": "Domain looks invalid (expected something like example.com).",
@@ -634,14 +752,21 @@ def _http_status_from_response(data: bytes) -> int | None:
 def probe_port(ip: str, port: int, timeout: float = 3.0, service: str | None = None) -> str:
     """Probe a TCP port. Returns 'refused'/'timeout'/'error' or 'open:<detail>'.
 
-    Details: smtp, http=NNN, tls, tcp-only (handshake ok, client data got no
+    Details: ssh, smtp, http=NNN, tls, tcp-only (handshake ok, client data got no
     response - possible DPI), reset, no-smtp-banner, ...
     """
-    svc = service or {25: "smtp", 80: "http", 443: "tls"}.get(port, "tcp")
+    svc = service or {22: "ssh", 25: "smtp", 80: "http", 443: "tls"}.get(port, "tcp")
     sock, state = _connect(ip, port, timeout)
     if sock is None:
         return state
     try:
+        if svc == "ssh":
+            banner = _recv_some(sock, timeout)
+            if banner.startswith(b"SSH-"):
+                return "open:ssh"
+            if banner:
+                return "open:no-ssh-banner"
+            return "open:no-data"
         if svc == "smtp":
             banner = _recv_some(sock, timeout)
             if not banner:
@@ -687,6 +812,17 @@ def probe_port(ip: str, port: int, timeout: float = 3.0, service: str | None = N
             except OSError:
                 pass
             return "open:tls"
+        if svc == "tcp":
+            sock.settimeout(min(timeout, 1.0))
+            try:
+                peek = sock.recv(256)
+            except OSError:
+                peek = b""
+            if peek.startswith(b"SSH-"):
+                return "open:ssh"
+            if peek.startswith(b"220"):
+                return "open:smtp"
+            return "open"
         return "open"
     finally:
         try:
@@ -695,12 +831,152 @@ def probe_port(ip: str, port: int, timeout: float = 3.0, service: str | None = N
             pass
 
 
+# --------------------------------------------------------------------------- progress / verdicts
+
+class Reporter:
+    """Thread-safe progress printer: '[ * ] ...' messages."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def say(self, key: str, **kwargs: object) -> None:
+        with self._lock:
+            print("[*] " + t(key, **kwargs), flush=True)
+
+
+def port_state(value: str) -> tuple[str, str]:
+    state, _, detail = value.partition(":")
+    return state, detail
+
+
+def is_good_service(value: str) -> bool:
+    state, detail = port_state(value)
+    if state != "open":
+        return False
+    return detail in ("ssh", "smtp", "tls", "data") or detail.startswith("http=")
+
+
+def is_data_drop(value: str) -> bool:
+    state, detail = port_state(value)
+    if state != "open":
+        return False
+    if detail.startswith("tcp-only") or detail.startswith("reset"):
+        return True
+    return detail in ("no-data", "no-smtp-banner", "recv-error", "send-error")
+
+
+def service_label(port: int, value: str) -> str:
+    _state, detail = port_state(value)
+    if detail == "ssh":
+        return f"SSH ({port})"
+    if detail == "smtp":
+        return f"SMTP ({port})"
+    if detail == "tls":
+        return f"TLS ({port})"
+    if detail.startswith("http="):
+        return f"HTTP {detail[5:]} ({port})"
+    if detail == "data":
+        return f"TCP ({port})"
+    return str(port)
+
+
+def evaluate_ip(row: dict[str, Any]) -> dict[str, Any]:
+    """Build a short verdict for one scan row: grade + facts + warnings + bad reasons."""
+    good: list[str] = []
+    warn: list[str] = []
+    bad: list[str] = []
+    info: list[str] = []
+    if row["rkn_code"] == "blocked":
+        bad.append(t("why_rkn_blocked"))
+    elif row["rkn_code"] == "unknown":
+        warn.append(t("why_rkn_unknown"))
+    else:
+        good.append(t("fact_rkn_clean"))
+
+    if row["bl_bad"]:
+        bad.append(t("why_dnsbl_listed", zones=", ".join(short_zone(z) for z in row["bl_bad"])))
+    else:
+        good.append(t("fact_dnsbl_clean"))
+    if row["uce3"]:
+        info.append(t("why_uce3"))
+
+    if not row["ptr"]:
+        warn.append(t("why_ptr_missing"))
+    elif row["fwd_ok"] is False:
+        warn.append(t("why_ptr_mismatch"))
+    else:
+        good.append(t("fact_ptr_ok", ptr=row["ptr"]))
+
+    ports: dict[int, str] = row["ports"]
+    ok_ports: list[int] = []
+    other_open: list[int] = []
+    drops: list[str] = []
+    refused = 0
+    timeouts = 0
+    soft_fail = False
+    for port, value in ports.items():
+        state, detail = port_state(value)
+        if is_data_drop(value):
+            drops.append(f"{port} ({detail})")
+        elif is_good_service(value):
+            ok_ports.append(port)
+            good.append(service_label(port, value))
+        elif state == "open":
+            other_open.append(port)
+        elif state == "refused":
+            refused += 1
+        elif state == "timeout":
+            timeouts += 1
+        else:
+            soft_fail = True
+    if drops:
+        bad.append(t("why_data_drop", ports=", ".join(drops)))
+    if other_open:
+        warn.append(t("why_unknown_services", ports=", ".join(str(p) for p in other_open)))
+    if ports and not ok_ports and not drops and not other_open and (refused or soft_fail):
+        warn.append(t("why_no_service"))
+    if not ports:
+        warn.append(t("why_port_not_checked"))
+
+    if bad:
+        grade = "bad"
+    elif ports and timeouts == len(ports):
+        grade = "nodata"
+    elif warn:
+        grade = "warn"
+    else:
+        grade = "good"
+    return {"grade": grade, "good": good, "warn": warn, "bad": bad, "info": info}
+
+
+def format_verdict(evaluation: dict[str, Any]) -> str:
+    grade = evaluation["grade"]
+    parts = (
+        list(evaluation["bad"])
+        + list(evaluation["warn"])
+        + list(evaluation["info"])
+        + list(evaluation["good"])
+    )
+    detail = "; ".join(parts)
+    label = t("grade_" + grade)
+    advice = t("advice_" + grade)
+    if detail:
+        return f"{label}: {detail}. {advice}"
+    return f"{label}: {advice}"
+
+
 # --------------------------------------------------------------------------- domain checks
 
 def print_domain_checks(
-    domain: str, selector: str, target_ips: list[str], timeout: float = 5.0
+    domain: str,
+    selector: str,
+    target_ips: list[str],
+    timeout: float = 5.0,
+    reporter: Reporter | None = None,
 ) -> None:
     print(t("domain_header", domain=domain, selector=selector))
+    if reporter:
+        reporter.say("prog_dom_mx", domain=domain)
     mx_ans = doh_query(domain, "MX", timeout)
     mxs: list[tuple[int, str]] = []
     for rec in mx_ans.records:
@@ -720,6 +996,8 @@ def print_domain_checks(
         err = f" ({mx_ans.error})" if mx_ans.error else ""
         print(t("mx_none", err=err))
 
+    if reporter:
+        reporter.say("prog_dom_spf", domain=domain)
     spf = next((r for r in txt_lookup(domain, timeout) if r.lower().startswith("v=spf1")), None)
     print(f"SPF: {spf if spf else t('missing')}")
     if spf:
@@ -727,12 +1005,16 @@ def print_domain_checks(
             inc = t("yes") if f"ip4:{ip}" in spf else t("no")
             print(t("spf_include", ip=ip, yesno=inc))
 
+    if reporter:
+        reporter.say("prog_dom_dmarc", domain=domain)
     dmarc = next(
         (r for r in txt_lookup("_dmarc." + domain, timeout) if r.lower().startswith("v=dmarc1")),
         None,
     )
     print(f"DMARC: {dmarc if dmarc else t('missing')}")
 
+    if reporter:
+        reporter.say("prog_dom_dkim", domain=domain, selector=selector)
     dkim_name = f"{selector}._domainkey.{domain}"
     dkim = next((r for r in txt_lookup(dkim_name, timeout) if "dkim1" in r.lower()), None)
     if dkim:
@@ -741,6 +1023,8 @@ def print_domain_checks(
     else:
         print(t("dkim_missing", name=dkim_name))
 
+    if reporter and mx_ips:
+        reporter.say("prog_dom_ptr", domain=domain)
     for host, ip in mx_ips:
         ptr = ptr_lookup(ip, timeout)
         if ptr:
@@ -753,8 +1037,15 @@ def print_domain_checks(
 # --------------------------------------------------------------------------- scan
 
 def check_single(
-    ip: str, ports: list[int], timeout: float, dnsbl: bool = True
+    ip: str,
+    ports: list[int],
+    timeout: float,
+    dnsbl: bool = True,
+    reporter: Reporter | None = None,
+    detailed: bool = False,
 ) -> dict[str, Any]:
+    if reporter and detailed:
+        reporter.say("prog_ptr", ip=ip)
     ptr = ptr_lookup(ip, timeout)
     fwd_ok: bool | None = None
     if ptr:
@@ -763,10 +1054,16 @@ def check_single(
     uce3 = False
     refused: list[str] = []
     if dnsbl:
+        if reporter and detailed:
+            reporter.say("prog_dnsbl", ip=ip)
         listed, refused = dnsbl_lookup(ip)
         bl_bad = [z for z in listed if z != UCE_L3]
         uce3 = UCE_L3 in listed
-    port_results = {p: probe_port(ip, p, timeout) for p in ports}
+    port_results: dict[int, str] = {}
+    for port in ports:
+        if reporter and detailed:
+            reporter.say("prog_port", ip=ip, port=port)
+        port_results[port] = probe_port(ip, port, timeout)
     return {
         "ip": ip,
         "ptr": ptr,
@@ -794,6 +1091,7 @@ def print_table(headers: tuple[str, ...], rows: list[list[str]]) -> None:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    rep = Reporter()
     try:
         targets = parse_targets(args.targets)
         ports = [] if args.no_ports else parse_ports(args.ports)
@@ -804,6 +1102,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(t("err_no_targets"), file=sys.stderr)
         return 2
 
+    rep.say("prog_scan_start", count=str(len(targets)))
     groups: dict[str, list[str]] = {}
     for ip in targets:
         groups.setdefault(_subnet_key(ip), []).append(ip)
@@ -812,6 +1111,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if not args.no_rkn:
         for idx, (key, ips) in enumerate(groups.items()):
             query = f"{key}.0/24" if len(ips) > 1 else ips[0]
+            rep.say("prog_rkn", target=query)
             info = rkn_check(query)
             code = "unknown" if info["error"] else ("blocked" if info["blocked"] else "clean")
             for ip in ips:
@@ -822,10 +1122,23 @@ def cmd_scan(args: argparse.Namespace) -> int:
     geo_map: dict[str, str] = {}
     if not args.no_geo:
         for key, ips in groups.items():
+            rep.say("prog_geo", ip=ips[0])
             geo_map[key] = geo_lookup(ips[0], args.timeout)
 
+    single = len(targets) == 1
+    ports_text = ",".join(str(p) for p in ports) if ports else "-"
+
     def work(ip: str) -> dict[str, Any]:
-        res = check_single(ip, ports, args.timeout, dnsbl=not args.no_dnsbl)
+        if not single:
+            rep.say("prog_ip", ip=ip, ports=ports_text)
+        res = check_single(
+            ip,
+            ports,
+            args.timeout,
+            dnsbl=not args.no_dnsbl,
+            reporter=rep,
+            detailed=single,
+        )
         res["rkn_code"] = rkn_map.get(ip, "unknown")
         res["geo"] = geo_map.get(_subnet_key(ip), "-")
         return res
@@ -876,17 +1189,40 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(t("notes_header"))
         for note in notes:
             print("  - " + note)
+    evaluations = [(r["ip"], evaluate_ip(r)) for r in rows]
     if args.domain:
         print()
-        print_domain_checks(args.domain, args.dkim_selector, targets[:4], args.timeout)
+        print_domain_checks(args.domain, args.dkim_selector, targets[:4], args.timeout, reporter=rep)
+    rep.say("prog_done")
+    print()
+    print(t("summary_header"))
+    counts = {"good": 0, "warn": 0, "bad": 0, "nodata": 0}
+    for ip, ev in evaluations:
+        counts[ev["grade"]] += 1
+        print(f"{ip} - {format_verdict(ev)}")
+    if len(rows) > 1:
+        print(
+            t(
+                "sum_total",
+                good=counts["good"],
+                warn=counts["warn"],
+                bad=counts["bad"],
+                nodata=counts["nodata"],
+            )
+        )
+        print(t("sum_pick"))
     return 0
 
 
 # --------------------------------------------------------------------------- mail mode
 
-def check_outbound_smtp(timeout: float = 5.0) -> list[dict[str, Any]]:
+def check_outbound_smtp(
+    timeout: float = 5.0, reporter: Reporter | None = None
+) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for host, port in OUTBOUND_TARGETS:
+        if reporter:
+            reporter.say("prog_mail_outbound", host=host, port=str(port))
         t0 = time.monotonic()
         sock, state = _connect(host, port, timeout)
         ms = int((time.monotonic() - t0) * 1000)
@@ -912,7 +1248,12 @@ def check_outbound_smtp(timeout: float = 5.0) -> list[dict[str, Any]]:
 
 
 def cmd_mail(args: argparse.Namespace) -> int:
-    raw_ip = args.ip or discover_public_ip(args.timeout)
+    rep = Reporter()
+    if args.ip:
+        raw_ip: str | None = args.ip
+    else:
+        rep.say("prog_pubip")
+        raw_ip = discover_public_ip(args.timeout)
     if not raw_ip:
         print(t("err_ip_unknown"), file=sys.stderr)
         return 2
@@ -922,10 +1263,13 @@ def cmd_mail(args: argparse.Namespace) -> int:
         print(f"{t('err_prefix')}{exc}", file=sys.stderr)
         return 2
 
+    rep.say("prog_mail_ptr")
     ptr = ptr_lookup(ip, args.timeout)
+    fwd_ok = False
     if ptr:
         fwd = a_lookup(ptr, args.timeout)
-        if ip in fwd:
+        fwd_ok = ip in fwd
+        if fwd_ok:
             fwd_text = t("ptr_fwd_yes")
         else:
             fwd_text = t("ptr_fwd_mismatch", addrs=",".join(fwd) or t("no_a"))
@@ -939,25 +1283,37 @@ def cmd_mail(args: argparse.Namespace) -> int:
     print(t("lbl_ptr", value=ptr_display))
     print(t("lbl_host", host=hostname, yesno=t("yes") if host_match else t("no")))
     print(f"GEO            : {geo_lookup(ip, args.timeout)}")
+
+    rkn_code = "unknown"
     if args.no_rkn:
         print(t("lbl_rkn", value=t("skipped")))
     else:
+        rep.say("prog_rkn", target=ip)
         info = rkn_check(ip)
         if info["error"]:
             rkn_text = t("rkn_error", err=info["error"])
         elif info["blocked"]:
             rkn_text = t("rkn_blocked_subnets", subnets=", ".join(info["subnets"]) or "n/a")
+            rkn_code = "blocked"
         else:
             rkn_text = t("rkn_clean")
+            rkn_code = "clean"
         print(t("lbl_rkn", value=rkn_text))
+
+    bl_bad: list[str] = []
+    uce3 = False
     if args.no_dnsbl:
         print(t("lbl_dnsbl", value=t("skipped")))
     else:
+        rep.say("prog_dnsbl", ip=ip)
         listed, refused = dnsbl_lookup(ip)
-        dnsbl_text, _bad = format_dnsbl(listed, refused)
+        dnsbl_text, bl_bad = format_dnsbl(listed, refused)
+        uce3 = UCE_L3 in listed
         print(t("lbl_dnsbl", value=dnsbl_text))
 
+    rep.say("prog_mail_local25")
     sock, state = _connect("127.0.0.1", 25, args.timeout)
+    local25 = sock is not None
     if sock is not None:
         banner = _recv_some(sock, args.timeout)
         try:
@@ -971,11 +1327,13 @@ def cmd_mail(args: argparse.Namespace) -> int:
     else:
         print(t("lbl_inbound", value=t("inbound_not_listening", state=state)))
 
+    outbound: list[dict[str, Any]] = []
     if args.no_outbound:
         print(t("lbl_outbound") + " " + t("skipped"))
     else:
         print(t("lbl_outbound"))
-        for row in check_outbound_smtp(args.timeout):
+        outbound = check_outbound_smtp(args.timeout, reporter=rep)
+        for row in outbound:
             dest = f"{row['host']}:{row['port']}"
             detail = f" - {row['detail']}" if row["detail"] else ""
             status = t("st_" + str(row["status"]))
@@ -983,7 +1341,69 @@ def cmd_mail(args: argparse.Namespace) -> int:
 
     if args.domain:
         print()
-        print_domain_checks(args.domain, args.dkim_selector, [ip], args.timeout)
+        print_domain_checks(args.domain, args.dkim_selector, [ip], args.timeout, reporter=rep)
+
+    good: list[str] = []
+    warn: list[str] = []
+    bad: list[str] = []
+    notes_info: list[str] = []
+    if local25:
+        good.append(t("mail_fact_local25"))
+    else:
+        bad.append(t("mail_why_local25"))
+    if not args.no_outbound and outbound:
+        ok = [r for r in outbound if str(r["status"]) in ("ok", "ok_tcp")]
+        fails = [
+            f"{r['host']}:{r['port']}"
+            for r in outbound
+            if str(r["status"]) not in ("ok", "ok_tcp")
+        ]
+        if fails:
+            warn.append(
+                t(
+                    "mail_why_outbound_fail",
+                    ok=str(len(ok)),
+                    total=str(len(outbound)),
+                    fails=", ".join(fails),
+                )
+            )
+        else:
+            good.append(t("mail_fact_outbound_ok", ok=str(len(ok)), total=str(len(outbound))))
+    if host_match:
+        good.append(t("mail_fact_hostname_ok"))
+    else:
+        warn.append(t("mail_why_hostname"))
+    if ptr and fwd_ok:
+        good.append(t("fact_ptr_ok", ptr=ptr))
+    elif ptr:
+        warn.append(t("why_ptr_mismatch"))
+    else:
+        warn.append(t("why_ptr_missing"))
+    if not args.no_rkn:
+        if rkn_code == "blocked":
+            bad.append(t("why_rkn_blocked"))
+        elif rkn_code == "unknown":
+            warn.append(t("why_rkn_unknown"))
+        else:
+            good.append(t("fact_rkn_clean"))
+    if not args.no_dnsbl:
+        if bl_bad:
+            bad.append(t("why_dnsbl_listed", zones=", ".join(short_zone(z) for z in bl_bad)))
+        else:
+            good.append(t("fact_dnsbl_clean"))
+        if uce3:
+            notes_info.append(t("why_uce3"))
+
+    if bad:
+        grade = "bad"
+    elif warn:
+        grade = "warn"
+    else:
+        grade = "good"
+    print()
+    print(t("summary_header"))
+    print(f"{t('grade_' + grade)}: " + "; ".join(bad + warn + notes_info + good))
+    print(t("mail_advice_" + grade))
     return 0
 
 
@@ -1006,10 +1426,6 @@ def _interactive_scan() -> None:
     except ValueError as exc:
         print(f"{t('err_prefix')}{exc}")
         return
-    domain = _ask("prompt_domain") or None
-    if domain and not _looks_like_domain(domain):
-        print(t("prompt_domain_invalid"))
-        domain = None
     port_text = _ask("prompt_ports")
     try:
         ports = parse_ports(port_text) if port_text else parse_ports(DEFAULT_PORTS)
@@ -1023,7 +1439,7 @@ def _interactive_scan() -> None:
         no_dnsbl=False,
         no_rkn=False,
         no_geo=False,
-        domain=domain,
+        domain=None,
         dkim_selector=DEFAULT_DKIM_SELECTOR,
         timeout=3.0,
         workers=32,
@@ -1033,7 +1449,7 @@ def _interactive_scan() -> None:
 
 
 def _interactive_mail() -> None:
-    domain = _ask("prompt_domain") or None
+    domain = _ask("prompt_domain_mail") or None
     if domain and not _looks_like_domain(domain):
         print(t("prompt_domain_invalid"))
         domain = None
@@ -1066,7 +1482,7 @@ def _interactive_domain() -> None:
         return
     selector = _ask("prompt_selector") or DEFAULT_DKIM_SELECTOR
     print()
-    print_domain_checks(domain, selector, [], 5.0)
+    print_domain_checks(domain, selector, [], 5.0, reporter=Reporter())
     print()
 
 

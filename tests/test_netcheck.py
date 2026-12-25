@@ -1,5 +1,6 @@
 import socket
 import threading
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -159,14 +160,14 @@ def test_interactive_scan_ru(
         return 0
 
     monkeypatch.setattr(nc, "cmd_scan", fake_scan)
-    answers = iter(["1", "203.0.113.10", "example.com", "", "0"])
+    answers = iter(["1", "203.0.113.10", "", "0"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
     assert nc.interactive() == 0
     assert len(calls) == 1
     ns = calls[0]
     assert getattr(ns, "targets") == ["203.0.113.10"]
-    assert getattr(ns, "domain") == "example.com"
-    assert getattr(ns, "ports") == "25,80,443"
+    assert getattr(ns, "domain") is None
+    assert getattr(ns, "ports") == "22,25,80,443"
     assert "Проверить IP" in capsys.readouterr().out
 
 
@@ -192,3 +193,86 @@ def test_main_no_args_goes_interactive(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(nc, "interactive", fake_interactive)
     assert nc.main([]) == 0
     assert called == [True]
+
+
+def test_default_ports_include_ssh() -> None:
+    assert nc.DEFAULT_PORTS == "22,25,80,443"
+
+
+def test_probe_port_ssh_local() -> None:
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def serve() -> None:
+        conn, _ = srv.accept()
+        conn.sendall(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu\r\n")
+        time.sleep(0.2)
+        conn.close()
+        srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert nc.probe_port("127.0.0.1", port, 2.0, service="ssh") == "open:ssh"
+    thread.join(3)
+
+
+def test_probe_port_generic_detects_ssh_banner() -> None:
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def serve() -> None:
+        conn, _ = srv.accept()
+        conn.sendall(b"SSH-2.0-OpenSSH_9.6p1 Ubuntu\r\n")
+        time.sleep(0.2)
+        conn.close()
+        srv.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    # Any non-standard port (e.g. 22057) with an SSH banner is detected as ssh.
+    assert nc.probe_port("127.0.0.1", port, 2.0) == "open:ssh"
+    thread.join(3)
+
+
+def _row(**kw: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "rkn_code": "clean",
+        "bl_bad": [],
+        "uce3": False,
+        "ptr": "mail.example.com",
+        "fwd_ok": True,
+        "ports": {22: "open:ssh", 80: "open:http=200"},
+    }
+    base.update(kw)
+    return base
+
+
+def test_evaluate_ip_good() -> None:
+    ev = nc.evaluate_ip(_row())
+    assert ev["grade"] == "good"
+    verdict = nc.format_verdict(ev)
+    assert verdict.startswith("GOOD")
+    assert "SSH (22)" in verdict
+    assert "HTTP 200 (80)" in verdict
+
+
+def test_evaluate_ip_bad_signals() -> None:
+    assert nc.evaluate_ip(_row(rkn_code="blocked"))["grade"] == "bad"
+    assert nc.evaluate_ip(_row(bl_bad=["bl.spamcop.net"]))["grade"] == "bad"
+    assert nc.evaluate_ip(_row(ports={80: "open:tcp-only"}))["grade"] == "bad"
+    assert nc.evaluate_ip(_row(ports={443: "open:reset"}))["grade"] == "bad"
+
+
+def test_evaluate_ip_info_warn_and_nodata() -> None:
+    ev = nc.evaluate_ip(_row(uce3=True))
+    assert ev["grade"] == "good"
+    assert any("UCEPROTECT" in i for i in ev["info"])
+    assert any("UCEPROTECT" in i for i in [nc.format_verdict(ev)])
+    ev = nc.evaluate_ip(_row(ptr=None, fwd_ok=None))
+    assert ev["grade"] == "warn"
+    ev = nc.evaluate_ip(_row(ports={80: "timeout", 443: "timeout"}, ptr=None, fwd_ok=None))
+    assert ev["grade"] == "nodata"
