@@ -98,7 +98,7 @@ python netcheck.py --en   # принудительно по-английски
 ### Windows (PowerShell)
 
 ```powershell
-cd C:\Dev\netcheck   # папка, куда скачан/скопирован проект (может быть любая своя)
+cd netcheck   # папка, куда скачан/скопирован проект (может быть любая своя)
 
 # одиночный IP + проверка DNS домена (вместо нулей и example.com — свои данные!)
 python netcheck.py scan 000.000.000.000 --domain example.com
@@ -161,7 +161,7 @@ Outbound SMTP  :
 ## Разработка
 
 ```powershell
-cd C:\Dev\netcheck
+cd netcheck
 uv sync
 uv run pytest
 uv run ruff check .

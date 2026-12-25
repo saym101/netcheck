@@ -98,7 +98,7 @@ The script shows a menu (IP/range/subnet, mail server, domain DNS), then prompts
 ### Windows (PowerShell)
 
 ```powershell
-cd C:\Dev\netcheck   # folder where you downloaded/copied the project (any folder works)
+cd netcheck   # folder where you downloaded/copied the project (any folder works)
 
 # single IP + domain DNS checks (replace zeros and example.com with your own data!)
 python netcheck.py scan 000.000.000.000 --domain example.com
@@ -161,7 +161,7 @@ Outbound SMTP  :
 ## Development
 
 ```powershell
-cd C:\Dev\netcheck
+cd netcheck
 uv sync
 uv run pytest
 uv run ruff check .
