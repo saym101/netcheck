@@ -37,7 +37,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 UA = f"netcheck/{VERSION}"
 
 DEFAULT_DKIM_SELECTOR = "mail"
@@ -1493,9 +1493,11 @@ def _ch_format_http(value: Any) -> str:
         return "n/a"
     try:
         item = value[0]
+        code = item[3] if len(item) > 3 else ""
         if item[0]:
-            code = item[3] if len(item) > 3 else ""
             return f"OK {code} ({item[1]:.2f}s)"
+        if code not in ("", None, 0, "0"):
+            return f"HTTP {code} ({item[1]:.2f}s)"
         text = str(item[2])
         if "refused" in text.lower():
             return "CLOSED (refused)"
@@ -1533,6 +1535,9 @@ def _ch_status(kind: str, value: Any) -> str:
         try:
             if item[0]:
                 return "ok"
+            code = item[3] if len(item) > 3 else None
+            if code not in (None, "", 0, "0"):
+                return "ok"  # any HTTP status code = host and app responded
             text = str(item[2]).lower()
         except Exception:  # noqa: BLE001
             return "unknown"

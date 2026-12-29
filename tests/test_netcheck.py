@@ -368,6 +368,11 @@ def test_ch_status_refused_and_timeout() -> None:
     assert nc._ch_status("tcp", [{"error": "Connection refused"}]) == "refused"
     assert nc._ch_status("tcp", [{"error": "Connection timed out"}]) == "timeout"
     assert nc._ch_status("tcp", None) == "unknown"
+    # HTTP 404 is a real response (reachable), not a failure
+    http_404 = [[0, 0.12, "Not Found", 404, "203.0.113.10"]]
+    assert nc._ch_status("http", http_404) == "ok"
+    assert nc._ch_format_http(http_404).startswith("HTTP 404")
+    assert nc._ch_ok("http", http_404)
 
 
 def test_evaluate_external_missing_node_and_refused() -> None:
